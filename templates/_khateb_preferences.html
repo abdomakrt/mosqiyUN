@@ -80,9 +80,9 @@
 
 {% macro render_mosque_checkbox_grid(id_prefix, field_name, title, hint, mosques, selected_ids=[], system_locked_ids=[], css_class='') %}
 <div class="mb-3">
-    <label class="form-label fw-bold mb-1">{{ title }}</label>
+    <label class="form-label fw-bold mb-1" id="{{ id_prefix }}_{{ field_name }}_title">{{ title }}</label>
     {% if hint %}
-    <div class="text-muted small mb-2">{{ hint }}</div>
+    <div class="text-muted small mb-2" id="{{ id_prefix }}_{{ field_name }}_hint">{{ hint }}</div>
     {% endif %}
     {% if mosques %}
     <div class="border rounded-3 p-2 mosque-grid-scroll">

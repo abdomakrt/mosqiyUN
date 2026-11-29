@@ -482,6 +482,8 @@ function openAddKhatebModal() {
 
     document.getElementById('km_cycle_topic').value = '';
     document.getElementById('km_cycle_topic_label').textContent = 'موضوع الخطبة للدورة 1 (اختياري)';
+    document.getElementById('km_initial_visited_mosques_title').textContent = 'المساجد التي زارها الخطيب مسبقاً (تُحتسب ضمن الدورة الأولى)';
+    document.getElementById('km_initial_visited_mosques_hint').textContent = 'حدد المساجد التي خطب فيها الخطيب مسبقاً عند تسجيله حتى لا يُعاد توزيعه إليها قبل إتمام بقية المساجد في الدورة الأولى.';
 
     const modeSelect = document.getElementById('km_availability_mode');
     modeSelect.value = 'always';
@@ -515,6 +517,8 @@ function openEditKhatebModal(khatebId) {
     const cycleNum = data.current_cycle || 1;
     document.getElementById('km_cycle_topic_label').textContent = `موضوع الخطبة للدورة ${cycleNum} (اختياري)`;
     document.getElementById('km_cycle_topic').value = data.cycle_topic || '';
+    document.getElementById('km_initial_visited_mosques_title').textContent = `المساجد المزارة في الدورة الحالية (الدورة ${cycleNum})`;
+    document.getElementById('km_initial_visited_mosques_hint').textContent = 'يمكنك إلغاء تحديد أي مسجد (حتى الموزع بالنظام) لإتاحته مجدداً كخيار متوافق دون حذف سجل الخطب السابقة.';
 
     const modeSelect = document.getElementById('km_availability_mode');
     modeSelect.value = data.availability_mode || 'always';
@@ -535,7 +539,7 @@ function openEditKhatebModal(khatebId) {
         if (cb) cb.checked = true;
     });
 
-    const systemSet = new Set(data.system_visited_c1 || []);
+    const systemSet = new Set(data.system_visited_current || []);
     (data.initial_visited_mosques || []).forEach(mid => {
         const cb = document.getElementById(`km_initial_visited_mosques_${mid}`);
         if (cb) cb.checked = true;
@@ -544,12 +548,11 @@ function openEditKhatebModal(khatebId) {
         const cb = document.getElementById(`km_initial_visited_mosques_${mid}`);
         if (cb) {
             cb.checked = true;
-            cb.disabled = true;
             const label = cb.closest('.form-check')?.querySelector('label');
             if (label && !label.querySelector('.sys-assigned-badge')) {
                 const span = document.createElement('span');
                 span.className = 'badge bg-success-subtle text-success border border-success-subtle ms-1 sys-assigned-badge';
-                span.textContent = 'موزع بالنظام (د1)';
+                span.textContent = `موزع بالنظام (د${cycleNum})`;
                 label.appendChild(span);
             }
         }

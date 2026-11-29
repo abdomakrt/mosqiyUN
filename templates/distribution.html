@@ -199,6 +199,11 @@
                                     خيارات
                                 </button>
                                 <ul class="dropdown-menu dropdown-menu-end shadow-sm border-0">
+                                    <li>
+                                        <button type="button" class="dropdown-item text-primary" onclick="openSwapModal({{ a.id }})">
+                                            <i class="fa-solid fa-right-left me-2"></i> تبديل / تغيير الخطيب
+                                        </button>
+                                    </li>
                                     {% if a.status == 'confirmed' %}
                                     <li>
                                         <form method="POST" action="{{ url_for('admin_apologize_assignment', assignment_id=a.id) }}" onsubmit="return confirm('تسجيل اعتذار الشيخ والبحث عن خطيب بديل تلقائياً؟');">
@@ -263,6 +268,9 @@
                 </div>
 
                 <div class="mobile-item-actions">
+                    <button type="button" class="btn btn-outline-primary btn-sm" onclick="openSwapModal({{ a.id }})">
+                        <i class="fa-solid fa-right-left"></i> تبديل الخطيب
+                    </button>
                     {% if a.status == 'confirmed' %}
                     <form method="POST" action="{{ url_for('admin_apologize_assignment', assignment_id=a.id) }}" onsubmit="return confirm('تسجيل اعتذار الشيخ والبحث عن خطيب بديل تلقائياً؟');">
                         <button type="submit" class="btn btn-outline-warning text-dark btn-sm">
@@ -316,9 +324,17 @@
                         <div class="text-muted small"><i class="fa-solid fa-location-dot me-1"></i> {{ item.mosque.address }}</div>
                         {% endif %}
                     </div>
-                    <span class="badge bg-danger-subtle text-danger border border-danger-subtle">
-                        {{ item.reason }}
-                    </span>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <span class="badge bg-danger-subtle text-danger border border-danger-subtle">
+                            {{ item.reason }}
+                        </span>
+                        {% set comp_list = unassigned_compatible_map.get(item.mosque.id, {}).get('candidates', []) %}
+                        {% if comp_list %}
+                        <button type="button" class="btn btn-outline-success btn-sm" onclick="openUnassignedAssignModal({{ item.mosque.id }})">
+                            <i class="fa-solid fa-user-plus me-1"></i> تعيين متوافق ({{ comp_list|length }})
+                        </button>
+                        {% endif %}
+                    </div>
                 </div>
             </div>
             {% endfor %}
@@ -431,6 +447,72 @@
 </div>
 {% endif %}
 
+<!-- Modal التبديل اليدوي المتوافق فقط -->
+<div class="modal fade" id="swapModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-fullscreen-sm-down">
+        <div class="modal-content">
+            <form method="POST" id="swapForm" action="">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold">
+                        <i class="fa-solid fa-right-left text-primary me-2"></i> تبديل / تغيير الخطيب (متوافق فقط)
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="p-3 bg-light rounded-3 border mb-3">
+                        <div class="small text-muted">المسجد المستهدف:</div>
+                        <div class="fw-bold text-dark fs-6" id="swapMosqueName"></div>
+                        <div class="small text-primary mt-1">الخطيب الحالي: <span id="swapCurrentKhateb" class="fw-bold"></span></div>
+                    </div>
+
+                    <div id="swapOptionsContainer"></div>
+
+                    <div id="swapEmptyState" class="alert alert-warning border-0 small d-none mb-0">
+                        <i class="fa-solid fa-circle-info me-1"></i>
+                        لا توجد خيارات متوافقة حالياً لهذا المسجد (بسبب استكمال زيارة المسجد في الدورة، أو الاستثناءات، أو عدم التوافر).
+                        يمكنك الدخول إلى
+                        <a href="{{ url_for('khutbas') }}" class="fw-bold text-decoration-underline">إدارة الخطباء</a>
+                        وإلغاء تحديد المسجد من المساجد المزارة للخطيب ليصبح متاحاً كخيار متوافق.
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">إلغاء</button>
+                    <button type="submit" class="btn btn-primary" id="swapSubmitBtn">تنفيذ التبديل</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- Modal تعيين خطيب متوافق لمسجد شاغر -->
+<div class="modal fade" id="assignUnassignedModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered modal-fullscreen-sm-down">
+        <div class="modal-content">
+            <form method="POST" action="{{ url_for('admin_assign_unassigned_mosque') }}">
+                <input type="hidden" name="target_date" value="{{ target_date.strftime('%Y-%m-%d') }}">
+                <input type="hidden" name="mosque_id" id="unassignedMosqueIdInput" value="">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold">
+                        <i class="fa-solid fa-user-plus text-success me-2"></i> تعيين خطيب متوافق للمسجد
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="p-2 px-3 bg-light rounded-3 border mb-3">
+                        <div class="small text-muted">المسجد:</div>
+                        <div class="fw-bold text-dark" id="unassignedMosqueName"></div>
+                    </div>
+                    <div id="unassignedCandidatesContainer"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">إلغاء</button>
+                    <button type="submit" class="btn btn-success">تأكيد التعيين</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <!-- منطقة نص الواتساب المخفي للنسخ السريع -->
 <textarea id="whatsappPayload" style="display:none;">{{ whatsapp_text }}</textarea>
 
@@ -449,6 +531,147 @@
 
 {% block extra_scripts %}
 <script>
+const SWAP_OPTIONS_MAP = {{ swap_options_map | tojson }};
+const UNASSIGNED_COMPATIBLE_MAP = {{ unassigned_compatible_map | tojson }};
+
+function createOptionTile(name, value, primaryText, secondaryText, badgeText, badgeClass, checkedDefault) {
+    const label = document.createElement('label');
+    label.className = 'd-flex align-items-start gap-2 p-2 px-3 border rounded-3 mb-2 bg-white';
+    label.style.cursor = 'pointer';
+
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = name;
+    radio.value = value;
+    radio.className = 'form-check-input mt-1 flex-shrink-0';
+    radio.required = true;
+    if (checkedDefault) radio.checked = true;
+
+    const body = document.createElement('div');
+    body.className = 'flex-grow-1';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'd-flex flex-wrap justify-content-between align-items-center gap-1';
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'fw-bold text-dark';
+    titleSpan.textContent = primaryText;
+    topRow.appendChild(titleSpan);
+
+    if (badgeText) {
+        const badge = document.createElement('span');
+        badge.className = badgeClass;
+        badge.textContent = badgeText;
+        topRow.appendChild(badge);
+    }
+
+    body.appendChild(topRow);
+    if (secondaryText) {
+        const sub = document.createElement('div');
+        sub.className = 'small text-muted mt-1';
+        sub.textContent = secondaryText;
+        body.appendChild(sub);
+    }
+
+    label.appendChild(radio);
+    label.appendChild(body);
+    return label;
+}
+
+function openSwapModal(assignmentId) {
+    const info = SWAP_OPTIONS_MAP[String(assignmentId)];
+    if (!info) return;
+
+    document.getElementById('swapForm').action = `/assignment/${assignmentId}/swap`;
+    document.getElementById('swapMosqueName').textContent = info.mosque_name || '';
+    document.getElementById('swapCurrentKhateb').textContent = info.khateb_name || '';
+
+    const container = document.getElementById('swapOptionsContainer');
+    container.innerHTML = '';
+
+    const reserves = info.reserve_candidates || [];
+    const swaps = info.swap_candidates || [];
+    let firstChecked = false;
+
+    if (reserves.length > 0) {
+        const h = document.createElement('div');
+        h.className = 'fw-bold small text-success mb-2';
+        h.textContent = `خطباء الاحتياط المتوافقون (${reserves.length}):`;
+        container.appendChild(h);
+
+        reserves.forEach(item => {
+            const sub = item.repeated_last_week
+                ? 'تنبيه: خطب في هذا المسجد الجمعة الماضية (نهاية دورة)'
+                : `الدورة ${item.current_cycle} • جاهز للتعيين المباشر`;
+            const tile = createOptionTile(
+                'selection',
+                `reserve:${item.khateb_id}`,
+                item.khateb_name,
+                sub,
+                'احتياط متوافق',
+                'badge bg-success-subtle text-success border border-success-subtle',
+                !firstChecked
+            );
+            firstChecked = true;
+            container.appendChild(tile);
+        });
+    }
+
+    if (swaps.length > 0) {
+        const h = document.createElement('div');
+        h.className = 'fw-bold small text-primary mt-3 mb-2';
+        h.textContent = `التبديل الثنائي المتوافق مع مسجد آخر (${swaps.length}):`;
+        container.appendChild(h);
+
+        swaps.forEach(item => {
+            const sub = `معين حالياً في: ${item.mosque_name} (كلا الخطيبين متوافقان مع مسجد الآخر)`;
+            const tile = createOptionTile(
+                'selection',
+                `swap:${item.assignment_id}`,
+                item.khateb_name,
+                sub,
+                'تبديل ثنائي',
+                'badge bg-primary-subtle text-primary border border-primary-subtle',
+                !firstChecked
+            );
+            firstChecked = true;
+            container.appendChild(tile);
+        });
+    }
+
+    const hasOptions = reserves.length > 0 || swaps.length > 0;
+    document.getElementById('swapEmptyState').classList.toggle('d-none', hasOptions);
+    document.getElementById('swapSubmitBtn').classList.toggle('d-none', !hasOptions);
+
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('swapModal')).show();
+}
+
+function openUnassignedAssignModal(mosqueId) {
+    const info = UNASSIGNED_COMPATIBLE_MAP[String(mosqueId)];
+    if (!info) return;
+
+    document.getElementById('unassignedMosqueIdInput').value = String(mosqueId);
+    document.getElementById('unassignedMosqueName').textContent = info.mosque_name || '';
+
+    const container = document.getElementById('unassignedCandidatesContainer');
+    container.innerHTML = '';
+
+    (info.candidates || []).forEach((item, idx) => {
+        const sub = `الدورة ${item.current_cycle} • متوافق تماماً`;
+        container.appendChild(createOptionTile(
+            'khateb_id',
+            String(item.khateb_id),
+            item.khateb_name,
+            sub,
+            'احتياط متوافق',
+            'badge bg-success-subtle text-success border border-success-subtle',
+            idx === 0
+        ));
+    });
+
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('assignUnassignedModal')).show();
+}
+
 function filterSchedules(mode, btn) {
     document.querySelectorAll('#scheduleFilterGroup button').forEach(b => b.classList.remove('active'));
     if (btn) btn.classList.add('active');

@@ -537,3 +537,306 @@ class DistributionEngine:
                 sched.khateb_ids = json.dumps(assigned)
         db.session.commit()
         return True, "تم التراجع عن الاعتذار وتأكيد التعيين بنجاح"
+
+    def is_khateb_compatible_for_mosque(self, khateb, mosque_id, week_date):
+        """
+        التحقق الصارم من توافق خطيب مع مسجد في جمعة محددة:
+        1. مفعّل ومتاح في التاريخ (حسب التناوب وجمعات الغياب).
+        2. لم يعتذر في هذه الجمعة.
+        3. المسجد ضمن مساجده المسموحة (غير مستثنى) ولم يزره في دورته الحالية.
+        """
+        if not khateb or khateb.is_active != 1:
+            return False
+        if not khateb.is_available_for_date(week_date):
+            return False
+
+        apologized = Assignment.query.filter_by(
+            khateb_id=khateb.id,
+            week_date=week_date,
+            status='apologized'
+        ).first()
+        if apologized:
+            return False
+
+        unvisited = self.get_unvisited_mosques_for_khateb(
+            khateb,
+            week_date,
+            exclude_week_date=week_date,
+            advance_cycle=False
+        )
+        return mosque_id in unvisited
+
+    def get_compatible_reserves_for_mosque(self, mosque_id, week_date, exclude_khateb_id=None):
+        """جلب الخطباء غير المعينين (الاحتياط) المتوافقين تماماً مع مسجد في جمعة محددة"""
+        confirmed_same_week = Assignment.query.filter_by(
+            week_date=week_date,
+            status='confirmed'
+        ).all()
+        assigned_khateb_ids = {a.khateb_id for a in confirmed_same_week}
+
+        reserve_candidates = []
+        all_active = Khateb.query.filter_by(is_active=1).order_by(Khateb.name.asc()).all()
+        for k in all_active:
+            if k.id == exclude_khateb_id or k.id in assigned_khateb_ids:
+                continue
+            if self.is_khateb_compatible_for_mosque(k, mosque_id, week_date):
+                prev_mid = self.get_previous_week_mosque(k.id, week_date)
+                reserve_candidates.append({
+                    'khateb_id': k.id,
+                    'khateb_name': k.name,
+                    'availability_mode': k.availability_mode,
+                    'current_cycle': k.current_cycle,
+                    'urgency': self.compute_urgency(k, week_date),
+                    'repeated_last_week': (prev_mid == mosque_id),
+                })
+
+        reserve_candidates.sort(key=lambda item: (1 if item['repeated_last_week'] else 0, -item['urgency'], item['khateb_name']))
+        return reserve_candidates
+
+    def get_compatible_swap_options(self, assignment_id):
+        """
+        جلب كافة خيارات الاستبدال والتبديل المتوافقة فقط لتعيين محدد في جدول الأسبوع:
+        - reserve_candidates: خطباء غير معينين (احتياط متاح) متوافقون تماماً مع هذا المسجد.
+        - swap_candidates: تعيينات مؤكدة أخرى يمكن التبديل معها بحيث يكون الطرفان متوافقين.
+        """
+        assignment = db.session.get(Assignment, assignment_id)
+        if not assignment or assignment.status not in ('confirmed', 'apologized'):
+            return {'reserve_candidates': [], 'swap_candidates': []}
+
+        week_date = assignment.week_date
+        mosque_id = assignment.mosque_id
+        current_khateb = assignment.khateb
+
+        confirmed_same_week = Assignment.query.filter_by(
+            week_date=week_date,
+            status='confirmed'
+        ).all()
+
+        reserve_candidates = self.get_compatible_reserves_for_mosque(
+            mosque_id, week_date, exclude_khateb_id=assignment.khateb_id
+        )
+
+        # 2. خيارات التبديل الثنائي المتوافق (فقط إذا كان التعيين الحالي مؤكداً)
+        swap_candidates = []
+        if assignment.status == 'confirmed' and current_khateb:
+            for other in confirmed_same_week:
+                if other.id == assignment.id:
+                    continue
+                other_k = other.khateb
+                if (
+                    self.is_khateb_compatible_for_mosque(other_k, mosque_id, week_date)
+                    and self.is_khateb_compatible_for_mosque(current_khateb, other.mosque_id, week_date)
+                ):
+                    prev_other = self.get_previous_week_mosque(other_k.id, week_date)
+                    prev_curr = self.get_previous_week_mosque(current_khateb.id, week_date)
+                    swap_candidates.append({
+                        'assignment_id': other.id,
+                        'khateb_id': other_k.id,
+                        'khateb_name': other_k.name,
+                        'mosque_id': other.mosque_id,
+                        'mosque_name': other.mosque.name if other.mosque else '',
+                        'repeated_last_week': (prev_other == mosque_id or prev_curr == other.mosque_id),
+                    })
+
+        swap_candidates.sort(key=lambda item: (1 if item['repeated_last_week'] else 0, item['mosque_name']))
+
+        return {
+            'reserve_candidates': reserve_candidates,
+            'swap_candidates': swap_candidates,
+        }
+
+    def manual_replace_or_swap(self, assignment_id, target_type, target_id):
+        """
+        تنفيذ استبدال أو تبديل يدوي مقيّد بالخيارات المتوافقة فقط مع الحفاظ على قيود قاعدة البيانات والدورات.
+        target_type: 'reserve' (target_id = khateb_id) أو 'swap' (target_id = other_assignment_id)
+        """
+        assignment = db.session.get(Assignment, assignment_id)
+        if not assignment or assignment.status not in ('confirmed', 'apologized'):
+            return False, "التعيين المستهدف غير صالح للتعديل"
+
+        week_date = assignment.week_date
+        mosque_id = assignment.mosque_id
+
+        if target_type == 'reserve':
+            new_k = db.session.get(Khateb, int(target_id))
+            if not new_k:
+                return False, "الخطيب المختار غير موجود"
+
+            already_assigned = Assignment.query.filter_by(
+                khateb_id=new_k.id,
+                week_date=week_date,
+                status='confirmed'
+            ).first()
+            if already_assigned:
+                return False, "هذا الخطيب معيّن بالفعل في مسجد آخر بهذه الجمعة؛ استخدم التبديل الثنائي"
+
+            if not self.is_khateb_compatible_for_mosque(new_k, mosque_id, week_date):
+                return False, f"الشيخ {new_k.name} غير متوافق مع هذا المسجد أو غير متاح في هذه الجمعة"
+
+            old_khateb = assignment.khateb
+            old_status = assignment.status
+            replacement_for_id = assignment.id if old_status == 'apologized' else None
+
+            if old_status == 'confirmed':
+                # إزالة التعيين الإداري السابق دون وسمه كاعتذار
+                db.session.delete(assignment)
+                db.session.flush()
+            else:
+                # إذا كان المسجد شاغراً بسبب اعتذار سابق، يجب ألا يوجد تعيين مؤكد عليه بالفعل
+                existing_confirmed = Assignment.query.filter_by(
+                    mosque_id=mosque_id,
+                    week_date=week_date,
+                    status='confirmed'
+                ).first()
+                if existing_confirmed:
+                    return False, "تم تغطية هذا المسجد بالفعل بتعيين مؤكد"
+
+            db.session.expire(new_k, ['assignments'])
+            self.get_unvisited_mosques_for_khateb(
+                new_k,
+                week_date,
+                exclude_week_date=week_date,
+                advance_cycle=True
+            )
+
+            new_assign = Assignment(
+                khateb_id=new_k.id,
+                mosque_id=mosque_id,
+                week_date=week_date,
+                cycle_number=new_k.current_cycle,
+                status='confirmed',
+                replacement_for_id=replacement_for_id
+            )
+            db.session.add(new_assign)
+
+            sched = WeeklySchedule.query.filter_by(week_date=week_date).first()
+            if sched:
+                assigned_ids = sched.get_khateb_ids()
+                reserve_ids = sched.get_reserve_khateb_ids()
+
+                if old_status == 'confirmed' and old_khateb:
+                    if old_khateb.id in assigned_ids:
+                        assigned_ids.remove(old_khateb.id)
+                    if old_khateb.is_active == 1 and old_khateb.is_available_for_date(week_date):
+                        if old_khateb.id not in reserve_ids:
+                            reserve_ids.append(old_khateb.id)
+
+                if new_k.id in reserve_ids:
+                    reserve_ids.remove(new_k.id)
+                if new_k.id not in assigned_ids:
+                    assigned_ids.append(new_k.id)
+
+                sched.khateb_ids = json.dumps(assigned_ids)
+                sched.reserve_khateb_ids = json.dumps(reserve_ids)
+
+            db.session.commit()
+            return True, f"تم تبديل الخطيب وتعيين الشيخ {new_k.name} بنجاح"
+
+        elif target_type == 'swap':
+            if assignment.status != 'confirmed':
+                return False, "لا يمكن التبديل الثنائي إلا بين تعيينين مؤكدين"
+
+            other = db.session.get(Assignment, int(target_id))
+            if not other or other.status != 'confirmed' or other.week_date != week_date or other.id == assignment.id:
+                return False, "التعيين المقابل غير صالح للتبديل"
+
+            k1 = assignment.khateb
+            k2 = other.khateb
+            m1 = assignment.mosque_id
+            m2 = other.mosque_id
+
+            if not (
+                self.is_khateb_compatible_for_mosque(k2, m1, week_date)
+                and self.is_khateb_compatible_for_mosque(k1, m2, week_date)
+            ):
+                return False, "التبديل غير مسموح لأن أحد الخطيبين غير متوافق مع المسجد الآخر في دورته الحالية"
+
+            # فك قيد التفرد الجزئي مؤقتاً عبر حذف السجلين داخل نفس المعاملة ثم إعادة إنشائهما
+            db.session.delete(assignment)
+            db.session.delete(other)
+            db.session.flush()
+
+            db.session.expire(k1, ['assignments'])
+            db.session.expire(k2, ['assignments'])
+            self.get_unvisited_mosques_for_khateb(k1, week_date, exclude_week_date=week_date, advance_cycle=True)
+            self.get_unvisited_mosques_for_khateb(k2, week_date, exclude_week_date=week_date, advance_cycle=True)
+
+            new_a1 = Assignment(
+                khateb_id=k2.id,
+                mosque_id=m1,
+                week_date=week_date,
+                cycle_number=k2.current_cycle,
+                status='confirmed'
+            )
+            new_a2 = Assignment(
+                khateb_id=k1.id,
+                mosque_id=m2,
+                week_date=week_date,
+                cycle_number=k1.current_cycle,
+                status='confirmed'
+            )
+            db.session.add_all([new_a1, new_a2])
+            db.session.commit()
+            return True, f"تم التبديل الثنائي المتوافق بين الشيخ {k1.name} والشيخ {k2.name} بنجاح"
+
+        return False, "نوع التبديل غير معروف"
+
+    def manual_assign_to_unassigned_mosque(self, mosque_id, week_date, khateb_id):
+        """تعيين خطيب متوافق يدوياً لمسجد شاغر (غير معين) في جدول أسبوع محدد"""
+        if isinstance(week_date, str):
+            week_date = datetime.strptime(week_date, '%Y-%m-%d').date()
+
+        mosque = db.session.get(Mosque, int(mosque_id))
+        khateb = db.session.get(Khateb, int(khateb_id))
+        if not mosque or not khateb:
+            return False, "المسجد أو الخطيب غير موجود"
+
+        existing_mosque = Assignment.query.filter_by(
+            mosque_id=mosque.id,
+            week_date=week_date,
+            status='confirmed'
+        ).first()
+        if existing_mosque:
+            return False, "هذا المسجد معيّن بالفعل؛ استخدم التبديل من صف المسجد"
+
+        existing_khateb = Assignment.query.filter_by(
+            khateb_id=khateb.id,
+            week_date=week_date,
+            status='confirmed'
+        ).first()
+        if existing_khateb:
+            return False, "هذا الخطيب معيّن بالفعل في مسجد آخر بهذه الجمعة"
+
+        if not self.is_khateb_compatible_for_mosque(khateb, mosque.id, week_date):
+            return False, f"الشيخ {khateb.name} غير متوافق مع مسجد {mosque.name} أو غير متاح في هذه الجمعة"
+
+        db.session.expire(khateb, ['assignments'])
+        self.get_unvisited_mosques_for_khateb(
+            khateb,
+            week_date,
+            exclude_week_date=week_date,
+            advance_cycle=True
+        )
+
+        new_assign = Assignment(
+            khateb_id=khateb.id,
+            mosque_id=mosque.id,
+            week_date=week_date,
+            cycle_number=khateb.current_cycle,
+            status='confirmed'
+        )
+        db.session.add(new_assign)
+
+        sched = WeeklySchedule.query.filter_by(week_date=week_date).first()
+        if sched:
+            assigned_ids = sched.get_khateb_ids()
+            reserve_ids = sched.get_reserve_khateb_ids()
+            if khateb.id in reserve_ids:
+                reserve_ids.remove(khateb.id)
+            if khateb.id not in assigned_ids:
+                assigned_ids.append(khateb.id)
+            sched.khateb_ids = json.dumps(assigned_ids)
+            sched.reserve_khateb_ids = json.dumps(reserve_ids)
+
+        db.session.commit()
+        return True, f"تم تعيين الشيخ {khateb.name} في {mosque.name} بنجاح"

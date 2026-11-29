@@ -355,9 +355,9 @@ def khutbas():
 
     khateb_payloads = {}
     for k in all_khatebs:
-        system_visited_c1 = sorted(list(set(
+        system_visited_current = sorted(list(set(
             a.mosque_id for a in k.assignments
-            if a.cycle_number == 1 and a.status in ('confirmed', 'completed')
+            if a.cycle_number == k.current_cycle and a.status in ('confirmed', 'completed')
         )))
         khateb_payloads[k.id] = {
             'id': k.id,
@@ -367,8 +367,8 @@ def khutbas():
             'alternate_offset': k.alternate_offset if k.alternate_offset in (0, 1) else friday_ctx['offset_next'],
             'unavailable_dates': k.get_unavailable_dates(),
             'forbidden_mosques': k.get_forbidden_mosques(),
-            'initial_visited_mosques': k.get_initial_visited_mosques(),
-            'system_visited_c1': system_visited_c1,
+            'initial_visited_mosques': k.get_visited_mosques_in_cycle(),
+            'system_visited_current': system_visited_current,
             'current_cycle': k.current_cycle,
             'cycle_topic': k.get_active_cycle_topic(),
         }
@@ -460,8 +460,31 @@ def edit_khateb(khateb_id):
     forbidden = [int(x) for x in request.form.getlist('forbidden_mosques') if x.isdigit()]
     khateb.set_forbidden_mosques(forbidden)
 
-    initial_visited = [int(x) for x in request.form.getlist('initial_visited_mosques') if x.isdigit()]
-    khateb.set_initial_visited_mosques(initial_visited)
+    submitted_visited = {int(x) for x in request.form.getlist('initial_visited_mosques') if x.isdigit()}
+    # إزالة ارتباط أي مسجد موزع بالنظام في الدورة الحالية ألغى المدير تحديده (مع بقاء سجل الجمعة في التاريخ)
+    for a in khateb.assignments:
+        if a.cycle_number == khateb.current_cycle and a.status in ('confirmed', 'completed'):
+            if a.mosque_id not in submitted_visited:
+                a.cycle_number = 0
+
+    active_cycle_mosques = {
+        a.mosque_id for a in khateb.assignments
+        if a.cycle_number == khateb.current_cycle and a.status in ('confirmed', 'completed')
+    }
+    for mid in submitted_visited:
+        if mid not in active_cycle_mosques:
+            detached = Assignment.query.filter(
+                Assignment.khateb_id == khateb.id,
+                Assignment.mosque_id == mid,
+                Assignment.cycle_number == 0,
+                Assignment.status.in_(['confirmed', 'completed'])
+            ).order_by(Assignment.week_date.desc()).first()
+            if detached:
+                detached.cycle_number = khateb.current_cycle
+                active_cycle_mosques.add(mid)
+
+    if khateb.current_cycle == 1:
+        khateb.set_initial_visited_mosques(submitted_visited - active_cycle_mosques)
 
     # تحديث تواريخ الغياب/عدم التوفر وموضوع الدورة
     khateb.set_unavailable_dates(parse_unavailable_dates_from_form(request.form))
@@ -629,6 +652,23 @@ def distribution():
     unassigned_mosques = get_unassigned_mosques(assignments, apologized_assignments, sched)
     whatsapp_text = build_whatsapp_schedule_text(target_date, assignments, unassigned_mosques, reserve_khatebs)
 
+    swap_options_map = {}
+    for a in assignments:
+        swap_options_map[a.id] = {
+            'mosque_name': a.mosque.name if a.mosque else '',
+            'khateb_name': a.khateb.name if a.khateb else '',
+            'status': a.status,
+            **engine.get_compatible_swap_options(a.id)
+        }
+
+    unassigned_compatible_map = {}
+    for item in unassigned_mosques:
+        mid = item['mosque'].id
+        unassigned_compatible_map[mid] = {
+            'mosque_name': item['mosque'].name,
+            'candidates': engine.get_compatible_reserves_for_mosque(mid, target_date)
+        }
+
     # جميع الأسابيع الموزعة سابقاً مع إحصائياتها للفلترة والتنقل السريع
     all_schedules, schedule_items = get_schedule_summaries(selected_date=target_date)
     today_d = date.today()
@@ -642,6 +682,8 @@ def distribution():
         assignments=assignments,
         apologized_assignments=apologized_assignments,
         unassigned_mosques=unassigned_mosques,
+        swap_options_map=swap_options_map,
+        unassigned_compatible_map=unassigned_compatible_map,
         has_distribution=bool(assignments or apologized_assignments or sched),
         reserve_khatebs=reserve_khatebs,
         whatsapp_text=whatsapp_text,
@@ -704,6 +746,43 @@ def admin_apologize_assignment(assignment_id):
     flash(msg, 'success' if success else 'warning')
     a = db.session.get(Assignment, assignment_id)
     return redirect(url_for('distribution', date=a.week_date.strftime('%Y-%m-%d') if a else None))
+
+@app.route('/assignment/<int:assignment_id>/swap', methods=['POST'])
+@admin_required
+def admin_swap_assignment(assignment_id):
+    """تبديل يدوي لخطيب في التوزيع مقيّد بالخيارات المتوافقة فقط"""
+    a = db.session.get(Assignment, assignment_id)
+    date_str = a.week_date.strftime('%Y-%m-%d') if a else None
+    selection = request.form.get('selection', '').strip()
+    if ':' not in selection:
+        flash('يرجى اختيار خطيب متوافق للتبديل', 'warning')
+        return redirect(url_for('distribution', date=date_str))
+
+    target_type, target_id_str = selection.split(':', 1)
+    if target_type not in ('reserve', 'swap') or not target_id_str.isdigit():
+        flash('اختيار التبديل غير صالح', 'danger')
+        return redirect(url_for('distribution', date=date_str))
+
+    success, msg = engine.manual_replace_or_swap(assignment_id, target_type, int(target_id_str))
+    flash(msg, 'success' if success else 'danger')
+    return redirect(url_for('distribution', date=date_str))
+
+@app.route('/distribution/assign', methods=['POST'])
+@admin_required
+def admin_assign_unassigned_mosque():
+    """تعيين خطيب متوافق يدوياً لمسجد شاغر في جمعة محددة"""
+    date_str = request.form.get('target_date', '').strip()
+    mosque_id_str = request.form.get('mosque_id', '').strip()
+    khateb_id_str = request.form.get('khateb_id', '').strip()
+    if not (date_str and mosque_id_str.isdigit() and khateb_id_str.isdigit()):
+        flash('بيانات التعيين غير مكتملة', 'danger')
+        return redirect(url_for('distribution', date=date_str or None))
+
+    success, msg = engine.manual_assign_to_unassigned_mosque(
+        int(mosque_id_str), date_str, int(khateb_id_str)
+    )
+    flash(msg, 'success' if success else 'danger')
+    return redirect(url_for('distribution', date=date_str))
 
 @app.route('/assignment/<int:assignment_id>/delete', methods=['POST'])
 @admin_required

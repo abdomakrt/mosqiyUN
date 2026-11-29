@@ -739,6 +739,119 @@ class TestRequestedFeatures(unittest.TestCase):
         wa_after = my_after.split('id="whatsappPayload"')[1].split('</textarea>')[0]
         self.assertIn(reserves[0].name, wa_after)
 
+    # 18. إزالة المساجد المزارة في الدورة الحالية من لوحة الخطيب دون مسح السجل التاريخي
+    def test_admin_can_remove_system_visited_mosque_without_deleting_history(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=2, num_khatebs=2)
+        self.login_as_admin()
+        f1 = self.engine.get_current_friday()
+        f2 = f1 + timedelta(days=7)
+
+        ok, _, a1, _ = self.engine.distribute_for_week(f1)
+        self.assertTrue(ok)
+        assign_k0 = next(a for a in a1 if a.khateb_id == khatebs[0].id)
+        visited_mid = assign_k0.mosque_id
+        other_mid = mosques[1].id if visited_mid == mosques[0].id else mosques[0].id
+
+        # قبل التعديل: المسجد الذي زاره في f1 غير متوافق في f2
+        self.assertFalse(self.engine.is_khateb_compatible_for_mosque(khatebs[0], visited_mid, f2))
+        self.assertTrue(self.engine.is_khateb_compatible_for_mosque(khatebs[0], other_mid, f2))
+
+        # فتح صفحة الخطباء: مربعات الدورة الحالية لم تعد مقفلة (disabled)
+        khutbas_html = self.client.get('/khutbas').get_data(as_text=True)
+        self.assertNotIn('cb.disabled = true;', khutbas_html)
+
+        # المدير يزيل المسجد المزار من لوحة تعديل الخطيب
+        resp = self.client.post(f'/khateb/{khatebs[0].id}/edit', data={
+            'name': khatebs[0].name,
+            'phone': khatebs[0].phone,
+            'availability_mode': 'always',
+        }, follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
+
+        k0_refreshed = db.session.get(Khateb, khatebs[0].id)
+        self.assertEqual(k0_refreshed.get_visited_mosques_in_cycle(), [])
+        self.assertTrue(self.engine.is_khateb_compatible_for_mosque(k0_refreshed, visited_mid, f2))
+
+        # السجل التاريخي لجمعة f1 ما زال موجوداً ومؤكداً وإحصائية الراحة سليمة
+        hist = db.session.get(Assignment, assign_k0.id)
+        self.assertIsNotNone(hist)
+        self.assertEqual(hist.status, 'confirmed')
+        self.assertEqual(hist.cycle_number, 0)
+        cp, cr = self.engine.compute_rest_stats(k0_refreshed.id, f2)
+        self.assertEqual((cp, cr), (1, 0))
+
+    # 19. التبديل اليدوي المقيّد بالخيارات المتوافقة فقط (احتياط متوافق + تبديل ثنائي + مسجد شاغر)
+    def test_strict_compatible_manual_swap_and_reserve_replacement(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=3, num_khatebs=4)
+        self.login_as_admin()
+        f1 = self.engine.get_current_friday()
+
+        # جعل الاحتياط المتوقع (khatebs[3]) زار المسجد 3 مسبقاً، فهو متوافق مع 1 و 2 فقط
+        khatebs[3].set_initial_visited_mosques([mosques[2].id])
+        # جعل khatebs[2] يستثني المسجد 1
+        khatebs[2].set_forbidden_mosques([mosques[0].id])
+        db.session.commit()
+
+        ok, _, assigns, reserves = self.engine.distribute_for_week(f1)
+        self.assertTrue(ok)
+        self.assertEqual(len(assigns), 3)
+        self.assertEqual(len(reserves), 1)
+
+        a_m1 = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[0].id, status='confirmed').first()
+        a_m3 = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[2].id, status='confirmed').first()
+        res_k = reserves[0]
+
+        if res_k.id == khatebs[3].id:
+            opts_m3 = self.engine.get_compatible_swap_options(a_m3.id)
+            self.assertNotIn(res_k.id, [c['khateb_id'] for c in opts_m3['reserve_candidates']])
+            ok_bad, _ = self.engine.manual_replace_or_swap(a_m3.id, 'reserve', res_k.id)
+            self.assertFalse(ok_bad)
+
+            old_k1_id = a_m1.khateb_id
+            resp_swap = self.client.post(f'/assignment/{a_m1.id}/swap', data={
+                'selection': f'reserve:{res_k.id}'
+            }, follow_redirects=True)
+            self.assertEqual(resp_swap.status_code, 200)
+            new_a_m1 = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[0].id, status='confirmed').first()
+            self.assertEqual(new_a_m1.khateb_id, res_k.id)
+            self.assertFalse(self.engine.has_recent_uncompensated_apology(db.session.get(Khateb, old_k1_id), f1 + timedelta(days=7)))
+
+            sched = WeeklySchedule.query.filter_by(week_date=f1).first()
+            self.assertIn(old_k1_id, sched.get_reserve_khateb_ids())
+            self.assertNotIn(res_k.id, sched.get_reserve_khateb_ids())
+
+        # التبديل الثنائي المتوافق بين مسجدي 2 و 3 واختبار رفض غير المتوافق
+        a_m1_cur = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[0].id, status='confirmed').first()
+        a_m2_cur = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[1].id, status='confirmed').first()
+        a_m3_cur = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[2].id, status='confirmed').first()
+
+        if a_m3_cur.khateb_id == khatebs[2].id:
+            ok_forbidden_swap, _ = self.engine.manual_replace_or_swap(a_m1_cur.id, 'swap', a_m3_cur.id)
+            self.assertFalse(ok_forbidden_swap)
+
+        opts_m2 = self.engine.get_compatible_swap_options(a_m2_cur.id)
+        swap_ids = [s['assignment_id'] for s in opts_m2['swap_candidates']]
+        if a_m3_cur.id in swap_ids:
+            k_before_m2 = a_m2_cur.khateb_id
+            k_before_m3 = a_m3_cur.khateb_id
+            ok_sw, _ = self.engine.manual_replace_or_swap(a_m2_cur.id, 'swap', a_m3_cur.id)
+            self.assertTrue(ok_sw)
+            self.assertEqual(Assignment.query.filter_by(week_date=f1, mosque_id=mosques[1].id, status='confirmed').first().khateb_id, k_before_m3)
+            self.assertEqual(Assignment.query.filter_by(week_date=f1, mosque_id=mosques[2].id, status='confirmed').first().khateb_id, k_before_m2)
+
+        # تعيين خطيب متوافق لمسجد شاغر
+        a_m2_now = Assignment.query.filter_by(week_date=f1, mosque_id=mosques[1].id, status='confirmed').first()
+        freed_kid = a_m2_now.khateb_id
+        db.session.delete(a_m2_now)
+        db.session.commit()
+        resp_assign = self.client.post('/distribution/assign', data={
+            'target_date': f1.strftime('%Y-%m-%d'),
+            'mosque_id': str(mosques[1].id),
+            'khateb_id': str(freed_kid),
+        }, follow_redirects=True)
+        self.assertEqual(resp_assign.status_code, 200)
+        self.assertIsNotNone(Assignment.query.filter_by(week_date=f1, mosque_id=mosques[1].id, khateb_id=freed_kid, status='confirmed').first())
+
 
 if __name__ == '__main__':
     unittest.main()
