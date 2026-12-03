@@ -63,14 +63,16 @@ class DistributionEngine:
         حساب درجة أولوية الخطيب للخطبة في جمعة محددة:
         - الخطيب بالتناوب (جمعة يخطب وجمعة لا) يحصل على أولوية أعلى (+20)
         - الخطيب الذي اعتذر سابقاً ولم يخطب بعد اعتذاره يحصل على أولوية أعلى (+20)
-        - أولوية قصوى لمن ارتاح مؤخراً (+ cr * 10) لمنع استمراره في الراحة
-        - خصم لمن خطب متتالياً (- cp * 3) ليتناوب مع غيره في أخذ الراحة
-        - موازنة تقدم الخطباء في الدورة (- visited_count)
+        - أولوية قصوى لمن ارتاح مؤخراً (+ cr * 12) لمنع استمراره في الراحة
+        - موازنة الراحات في آخر 6 أسابيع موزّعة (+ recent_rests * 6) لمنع تكرر الراحة للخطيب الدائم قبل غيره
+        - خصم لمن خطب متتالياً (- cp * 4) ليتناوب مع غيره في أخذ الراحة
+        - موازنة تقدم الخطباء في الدورة بأثر لطيف (- (visited_count // 3)) لا يطغى على عدالة الراحات
         """
         cp, cr = self.compute_rest_stats(khateb.id, target_date)
+        recent_rests = self.get_recent_rest_count(khateb.id, target_date)
         alt_bonus = self.ALTERNATE_PRIORITY_BONUS if khateb.availability_mode == 'alternate' else 0
         apology_bonus = self.APOLOGY_PRIORITY_BONUS if self.has_recent_uncompensated_apology(khateb, target_date) else 0
-        return (cr * 10) - (cp * 3) + alt_bonus + apology_bonus - visited_count
+        return (cr * 12) - (cp * 4) + (recent_rests * 6) + alt_bonus + apology_bonus - (visited_count // 3)
 
     @staticmethod
     def get_current_friday():
@@ -120,6 +122,41 @@ class DistributionEngine:
                     break
 
         return consecutive_p, consecutive_r
+
+    @staticmethod
+    def get_recent_rest_count(khateb_id, target_date, window=6):
+        """
+        حساب عدد الأسابيع التي لم يخطب فيها الخطيب من آخر (window) أسابيع موزّعة فعلياً قبل التاريخ المستهدف،
+        لمنع تكرر حصول الخطيب الدائم على راحتين متقاربتين قبل أن يرتاح بقية الخطباء.
+        """
+        if isinstance(target_date, str):
+            target_date = datetime.strptime(target_date, '%Y-%m-%d').date()
+        elif isinstance(target_date, datetime):
+            target_date = target_date.date()
+
+        assign_weeks = {
+            row[0] for row in db.session.query(Assignment.week_date).filter(
+                Assignment.week_date < target_date,
+                Assignment.status.in_(['confirmed', 'completed'])
+            ).distinct().all()
+        }
+        sched_weeks = {
+            row[0] for row in db.session.query(WeeklySchedule.week_date).filter(
+                WeeklySchedule.week_date < target_date
+            ).distinct().all()
+        }
+        recent_weeks = sorted(assign_weeks | sched_weeks, reverse=True)[:window]
+        if not recent_weeks:
+            return 0
+
+        preached_weeks = {
+            row[0] for row in db.session.query(Assignment.week_date).filter(
+                Assignment.khateb_id == khateb_id,
+                Assignment.week_date.in_(recent_weeks),
+                Assignment.status.in_(['confirmed', 'completed'])
+            ).all()
+        }
+        return sum(1 for w in recent_weeks if w not in preached_weeks)
 
     @staticmethod
     def get_previous_week_mosque(khateb_id, target_date):

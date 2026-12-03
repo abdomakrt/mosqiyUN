@@ -483,8 +483,7 @@ def edit_khateb(khateb_id):
                 detached.cycle_number = khateb.current_cycle
                 active_cycle_mosques.add(mid)
 
-    if khateb.current_cycle == 1:
-        khateb.set_initial_visited_mosques(submitted_visited - active_cycle_mosques)
+    khateb.set_manual_visited_mosques(submitted_visited - active_cycle_mosques, cycle=khateb.current_cycle)
 
     # تحديث تواريخ الغياب/عدم التوفر وموضوع الدورة
     khateb.set_unavailable_dates(parse_unavailable_dates_from_form(request.form))
@@ -1201,8 +1200,8 @@ def migrate_legacy_sqlite_file(db_file):
             cur.execute(
                 """INSERT INTO khateb
                 (id, name, phone, password_hash, is_active, availability_mode, alternate_offset,
-                 unavailable_dates, forbidden_mosques, initial_visited_mosques, current_cycle, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 unavailable_dates, forbidden_mosques, initial_visited_mosques, manual_visited_by_cycle, current_cycle, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     k_dict['id'],
                     (k_dict.get('name') or '').strip() or f"خطيب {k_dict['id']}",
@@ -1214,6 +1213,7 @@ def migrate_legacy_sqlite_file(db_file):
                     k_dict.get('unavailable_dates') or '[]',
                     json.dumps(forbidden_ids),
                     json.dumps(visited_ids),
+                    k_dict.get('manual_visited_by_cycle') or '{}',
                     k_dict.get('current_cycle') or 1,
                     k_dict.get('created_at')
                 )
@@ -1312,7 +1312,8 @@ def ensure_schema(db_file=None):
             ('current_cycle', 'INTEGER DEFAULT 1'),
             ('cycle_topic', "TEXT DEFAULT ''"),
             ('cycle_topic_number', 'INTEGER'),
-            ('initial_visited_mosques', "TEXT DEFAULT '[]'")
+            ('initial_visited_mosques', "TEXT DEFAULT '[]'"),
+            ('manual_visited_by_cycle', "TEXT DEFAULT '{}'")
         ],
         'assignment': [
             ('cycle_number', 'INTEGER DEFAULT 1'),

@@ -518,7 +518,7 @@ function openEditKhatebModal(khatebId) {
     document.getElementById('km_cycle_topic_label').textContent = `موضوع الخطبة للدورة ${cycleNum} (اختياري)`;
     document.getElementById('km_cycle_topic').value = data.cycle_topic || '';
     document.getElementById('km_initial_visited_mosques_title').textContent = `المساجد المزارة في الدورة الحالية (الدورة ${cycleNum})`;
-    document.getElementById('km_initial_visited_mosques_hint').textContent = 'يمكنك إلغاء تحديد أي مسجد (حتى الموزع بالنظام) لإتاحته مجدداً كخيار متوافق دون حذف سجل الخطب السابقة.';
+    document.getElementById('km_initial_visited_mosques_hint').textContent = 'يمكنك تحديد المساجد المزارة في هذه الدورة أو إلغاء تحديد أي مسجد (حتى الموزع بالنظام) لإتاحته مجدداً كخيار متوافق دون حذف سجل الخطب السابقة.';
 
     const modeSelect = document.getElementById('km_availability_mode');
     modeSelect.value = data.availability_mode || 'always';

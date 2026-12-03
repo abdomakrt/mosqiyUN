@@ -60,6 +60,7 @@ class Khateb(db.Model):
     unavailable_dates = db.Column(db.Text, default='[]')  # JSON: تواريخ جمع محددة غير متاح فيها
     forbidden_mosques = db.Column(db.Text, default='[]')  # JSON: معرفات المساجد المستثناة
     initial_visited_mosques = db.Column(db.Text, default='[]')  # JSON: مساجد زارها قبل التسجيل تُحسب في الدورة الأولى
+    manual_visited_by_cycle = db.Column(db.Text, default='{}')  # JSON: خريطة المساجد المحددة يدوياً في الدورات >= 2
     current_cycle = db.Column(db.Integer, default=1)  # رقم الدورة الحالية (يبدأ من 1)
     cycle_topic = db.Column(db.String(200), default='')  # اسم موضوع الخطبة للدورة الحالية (اختياري)
     cycle_topic_number = db.Column(db.Integer, nullable=True)  # رقم الدورة المرتبطة بالموضوع
@@ -92,6 +93,40 @@ class Khateb(db.Model):
         clean_ids = sorted(list(set(int(x) for x in mosque_ids)))
         self.initial_visited_mosques = json.dumps(clean_ids)
 
+    def _get_manual_visited_map(self):
+        try:
+            raw = json.loads(self.manual_visited_by_cycle or '{}')
+            if not isinstance(raw, dict):
+                return {}
+            cleaned = {}
+            for k, v in raw.items():
+                if isinstance(v, list):
+                    cleaned[str(k)] = sorted(list({int(x) for x in v}))
+            return cleaned
+        except Exception:
+            return {}
+
+    def get_manual_visited_mosques(self, cycle=None):
+        """إرجاع المساجد المحددة يدوياً في دورة محددة (الدورة 1 عبر initial_visited_mosques وما بعدها عبر الخريطة)"""
+        c = cycle if cycle is not None else self.current_cycle
+        if c == 1:
+            return self.get_initial_visited_mosques()
+        return self._get_manual_visited_map().get(str(c), [])
+
+    def set_manual_visited_mosques(self, mosque_ids, cycle=None):
+        """حفظ المساجد المحددة يدوياً في الدورة المحددة (1 أو 2 أو 3 أو أي دورة)"""
+        c = cycle if cycle is not None else self.current_cycle
+        clean_ids = sorted(list({int(x) for x in mosque_ids}))
+        if c == 1:
+            self.initial_visited_mosques = json.dumps(clean_ids)
+            return
+        data = self._get_manual_visited_map()
+        if clean_ids:
+            data[str(c)] = clean_ids
+        else:
+            data.pop(str(c), None)
+        self.manual_visited_by_cycle = json.dumps(data)
+
     def get_unavailable_dates(self):
         try:
             return json.loads(self.unavailable_dates or '[]')
@@ -119,14 +154,13 @@ class Khateb(db.Model):
         return True
 
     def get_visited_mosques_in_cycle(self, cycle=None, exclude_week_date=None):
-        """المساجد التي زارها أو عُيّن فيها الخطيب في دورته الحالية"""
+        """المساجد التي زارها أو عُيّن فيها الخطيب في دورته المحددة (يدوياً أو عبر النظام)"""
         c = cycle if cycle is not None else self.current_cycle
         visited = set()
-        if c == 1:
-            allowed_ids = {m.id for m in self.get_allowed_mosques()}
-            for mid in self.get_initial_visited_mosques():
-                if mid in allowed_ids:
-                    visited.add(mid)
+        allowed_ids = {m.id for m in self.get_allowed_mosques()}
+        for mid in self.get_manual_visited_mosques(cycle=c):
+            if mid in allowed_ids:
+                visited.add(mid)
         for a in self.assignments:
             if exclude_week_date is not None and a.week_date == exclude_week_date:
                 continue

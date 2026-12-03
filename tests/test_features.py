@@ -852,6 +852,100 @@ class TestRequestedFeatures(unittest.TestCase):
         self.assertEqual(resp_assign.status_code, 200)
         self.assertIsNotNone(Assignment.query.filter_by(week_date=f1, mosque_id=mosques[1].id, khateb_id=freed_kid, status='confirmed').first())
 
+    # 20. إتاحة تعديل المساجد المزارة للدورة الحالية في الدورة 2 أو 3 أو أي دورة من لوحة الإدارة
+    def test_admin_can_edit_visited_mosques_in_cycle_2_and_3(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=4, num_khatebs=1)
+        k = khatebs[0]
+        self.login_as_admin()
+        f1 = self.engine.get_current_friday()
+        f2 = f1 + timedelta(days=7)
+
+        # سيناريو مشابه لحالة الخطيب في الواقع: أنهى الدورة الأولى وبانتقاله للدورة 2 لديه تعيين في مسجد 1
+        k.set_initial_visited_mosques([m.id for m in mosques])
+        k.current_cycle = 2
+        a_c2 = Assignment(
+            khateb_id=k.id,
+            mosque_id=mosques[0].id,
+            week_date=f1,
+            cycle_number=2,
+            status='confirmed'
+        )
+        db.session.add(a_c2)
+        db.session.commit()
+
+        # المساجد المحفوظة في الدورة 1 لا تتسرب للدورة 2
+        self.assertEqual(k.get_visited_mosques_in_cycle(), [mosques[0].id])
+
+        # 1) في الدورة 2: المدير يضيف مسجد 2 ومسجد 3 مع بقاء مسجد 1 الموزع بالنظام
+        resp_c2 = self.client.post(f'/khateb/{k.id}/edit', data={
+            'name': k.name,
+            'phone': k.phone,
+            'availability_mode': 'always',
+            'initial_visited_mosques': [str(mosques[0].id), str(mosques[1].id), str(mosques[2].id)],
+        }, follow_redirects=True)
+        self.assertEqual(resp_c2.status_code, 200)
+
+        k_ref = db.session.get(Khateb, k.id)
+        expected_c2 = sorted([mosques[0].id, mosques[1].id, mosques[2].id])
+        self.assertEqual(k_ref.get_visited_mosques_in_cycle(), expected_c2)
+        self.assertFalse(self.engine.is_khateb_compatible_for_mosque(k_ref, mosques[1].id, f2))
+        self.assertFalse(self.engine.is_khateb_compatible_for_mosque(k_ref, mosques[2].id, f2))
+        self.assertTrue(self.engine.is_khateb_compatible_for_mosque(k_ref, mosques[3].id, f2))
+
+        # تأكيد أن بيانات الدورة 1 الأصلية لم تتأثر
+        self.assertEqual(k_ref.get_initial_visited_mosques(), sorted([m.id for m in mosques]))
+        khutbas_html = self.client.get('/khutbas').get_data(as_text=True)
+        self.assertIn('زار 3 مسجداً', khutbas_html)
+
+        # 2) إزالة مسجد 1 (الموزع بالنظام في الدورة 2) مع الإبقاء على مسجد 2 فقط
+        resp_c2_edit = self.client.post(f'/khateb/{k.id}/edit', data={
+            'name': k.name,
+            'phone': k.phone,
+            'availability_mode': 'always',
+            'initial_visited_mosques': [str(mosques[1].id)],
+        }, follow_redirects=True)
+        self.assertEqual(resp_c2_edit.status_code, 200)
+        k_ref = db.session.get(Khateb, k.id)
+        self.assertEqual(k_ref.get_visited_mosques_in_cycle(), [mosques[1].id])
+        self.assertEqual(db.session.get(Assignment, a_c2.id).cycle_number, 0)
+        self.assertTrue(self.engine.is_khateb_compatible_for_mosque(k_ref, mosques[0].id, f2))
+
+        # 3) في الدورة 3: تبدأ نظيفة، والمدير يحدد مسجداً يدوياً ويحفظه بنجاح
+        k_ref.current_cycle = 3
+        db.session.commit()
+        self.assertEqual(k_ref.get_visited_mosques_in_cycle(), [])
+
+        resp_c3 = self.client.post(f'/khateb/{k.id}/edit', data={
+            'name': k.name,
+            'phone': k.phone,
+            'availability_mode': 'always',
+            'initial_visited_mosques': [str(mosques[3].id)],
+        }, follow_redirects=True)
+        self.assertEqual(resp_c3.status_code, 200)
+        k_ref = db.session.get(Khateb, k.id)
+        self.assertEqual(k_ref.get_visited_mosques_in_cycle(), [mosques[3].id])
+        self.assertEqual(k_ref.get_visited_mosques_in_cycle(cycle=2), [mosques[1].id])
+
+    # 21. عدالة توزيع الراحات للخطباء الدائمين وعدم تكرار نمط (راحة-خطبة-راحة) لمن لديه مساجد مزارة أكثر
+    def test_always_khateb_with_more_initial_visits_gets_fair_rest_rotation(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=4, num_khatebs=6)
+        # جعل خطيب دائم لديه مساجد مزارة مسبقاً أكثر من زملائه
+        khatebs[0].set_initial_visited_mosques([mosques[0].id, mosques[1].id, mosques[2].id])
+        db.session.commit()
+
+        f1 = self.engine.get_current_friday()
+        for w in range(6):
+            ok, _, _, _ = self.engine.distribute_for_week(f1 + timedelta(days=7 * w))
+            self.assertTrue(ok)
+
+        counts = {}
+        for k in khatebs:
+            counts[k.id] = Assignment.query.filter_by(khateb_id=k.id, status='confirmed').count()
+
+        # المتوسط المثالي لـ 24 تكليفاً على 6 خطباء هو 4 خطب لكل خطيب؛ نتحقق من تقارب العدالة وتفادي ظلم الخطيب الأول
+        self.assertGreaterEqual(counts[khatebs[0].id], 4)
+        self.assertLessEqual(max(counts.values()) - min(counts.values()), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
