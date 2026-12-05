@@ -2,6 +2,7 @@
 """
 اختبارات التحقق من الملاحظات الست الجديدة في نظام موزّع الجمعة
 """
+import random
 import unittest
 from datetime import date, timedelta
 
@@ -928,6 +929,8 @@ class TestRequestedFeatures(unittest.TestCase):
 
     # 21. عدالة توزيع الراحات للخطباء الدائمين وعدم تكرار نمط (راحة-خطبة-راحة) لمن لديه مساجد مزارة أكثر
     def test_always_khateb_with_more_initial_visits_gets_fair_rest_rotation(self):
+        # الخوارزمية تستخدم jitter عشوائياً لتفادي التعادل؛ تثبيته يجعل اختبار العدالة حتمياً
+        random.seed(42)
         mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=4, num_khatebs=6)
         # جعل خطيب دائم لديه مساجد مزارة مسبقاً أكثر من زملائه
         khatebs[0].set_initial_visited_mosques([mosques[0].id, mosques[1].id, mosques[2].id])
@@ -945,6 +948,66 @@ class TestRequestedFeatures(unittest.TestCase):
         # المتوسط المثالي لـ 24 تكليفاً على 6 خطباء هو 4 خطب لكل خطيب؛ نتحقق من تقارب العدالة وتفادي ظلم الخطيب الأول
         self.assertGreaterEqual(counts[khatebs[0].id], 4)
         self.assertLessEqual(max(counts.values()) - min(counts.values()), 1)
+
+
+    # 22. لا مسجد شاغر عند شحّ الخطباء المسموح لمسجد مميز: حافة إنقاذ تُستثنى من الدورة
+    def test_no_empty_mosque_when_only_two_khatebs_allowed(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=14, num_khatebs=16)
+        privileged = {khatebs[0].id, khatebs[1].id}
+        for k in khatebs:
+            if k.id not in privileged:
+                k.set_forbidden_mosques([mosques[0].id])
+        db.session.commit()
+
+        f1 = self.engine.get_current_friday()
+        previous_mosque1_khateb = None
+        for w in range(4):
+            week = f1 + timedelta(days=7 * w)
+            ok, _, assigns, _ = self.engine.distribute_for_week(week)
+            self.assertTrue(ok)
+            self.assertEqual(len(assigns), 14, f"مسجد شاغر في الأسبوع {w + 1}")
+
+            a_m1 = next(a for a in assigns if a.mosque_id == mosques[0].id)
+            self.assertIn(a_m1.khateb_id, privileged)
+            if previous_mosque1_khateb is not None:
+                self.assertNotEqual(a_m1.khateb_id, previous_mosque1_khateb)
+            previous_mosque1_khateb = a_m1.khateb_id
+
+            # الأسبوع الثالث فما بعد: الخطيبان زارا المسجد في دورتهما، فيُستخدم الإنقاذ
+            if w >= 2:
+                saved = Assignment.query.filter_by(
+                    week_date=week, mosque_id=mosques[0].id, status='confirmed'
+                ).first()
+                self.assertEqual(saved.cycle_number, 0)
+            db.session.expire_all()
+
+    # 23. السلوك الطبيعي لا يتغير: لا حواف إنقاذ حين تتوفر مساجد غير مزارة
+    def test_fallback_not_used_when_normal_candidates_exist(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=4, num_khatebs=6)
+        f1 = self.engine.get_current_friday()
+        for w in range(4):
+            ok, _, assigns, _ = self.engine.distribute_for_week(f1 + timedelta(days=7 * w))
+            self.assertTrue(ok)
+            self.assertEqual(len(assigns), 4)
+            self.assertTrue(all(a.cycle_number > 0 for a in assigns))
+
+    # 24. الاستثناء التلقائي لا يُضعف فحص التوافق اليدوي
+    def test_manual_compatibility_stays_strict_after_fallback(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=3, num_khatebs=4)
+        k = khatebs[0]
+        f1 = self.engine.get_current_friday()
+        db.session.add(Assignment(
+            khateb_id=k.id,
+            mosque_id=mosques[0].id,
+            week_date=f1,
+            cycle_number=k.current_cycle,
+            status='confirmed'
+        ))
+        db.session.commit()
+        db.session.expire_all()
+        self.assertFalse(self.engine.is_khateb_compatible_for_mosque(
+            db.session.get(Khateb, k.id), mosques[0].id, f1 + timedelta(days=7)
+        ))
 
 
 if __name__ == '__main__':

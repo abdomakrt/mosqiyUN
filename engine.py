@@ -196,15 +196,20 @@ class DistributionEngine:
     def _solve_week(self, target_friday, available_khatebs, mosques, exclude_week_date=None, advance_cycle=True):
         """
         حل مسألة مطابقة الخطباء المتاحين مع المساجد لجمعة محددة بأمثلية تامة (Min-Cost Max-Flow):
-        1. تعظيم عدد المساجد المغطاة إلى أقصى حد ممكن رياضياً.
+        1. تعظيم عدد المساجد المغطاة إلى أقصى حد ممكن رياضياً (لا مسجد شاغر ما دام هناك خطيب متاح).
         2. تعظيم مجموع درجات أولوية الخطباء المعينين (التناوب، الاعتذار، الراحة).
         3. تجنب تكرار مسجد الأسبوع الماضي (-50).
+        4. عند الشحّ تُضاف حواف إنقاذ للخطيب الذي زار المسجد في دورته، بعقوبة كبيرة لا تُستخدم إلا
+           إذا كان البديل ترك المسجد شاغراً؛ ويُسجّل تعيينه بـ cycle_number = 0 فيُستثنى من حساب الدورة.
         يرجع: (best_assignment_dict, eligible_khatebs)
         """
+        self._fallback_pairs = set()
         candidate_map = {}
+        fallback_map = {}
         urgency_map = {}
         prev_mosque_map = {}
 
+        mosque_ids_set = {m.id for m in mosques}
         for khateb in available_khatebs:
             unvisited = self.get_unvisited_mosques_for_khateb(
                 khateb,
@@ -212,21 +217,31 @@ class DistributionEngine:
                 exclude_week_date=exclude_week_date,
                 advance_cycle=advance_cycle
             )
+            unvisited = [mid for mid in unvisited if mid in mosque_ids_set]
+            visited_set = set(khateb.get_visited_mosques_in_cycle(exclude_week_date=exclude_week_date))
+            allowed_ids = {m.id for m in khateb.get_allowed_mosques()}
             if unvisited:
                 candidate_map[khateb.id] = unvisited
-                visited_set = set(khateb.get_visited_mosques_in_cycle(exclude_week_date=exclude_week_date))
-                allowed_ids = {m.id for m in khateb.get_allowed_mosques()}
+            # حواف الإنقاذ تُفعّل فقط في التوزيع العادي، لا في فحوص التوافق أو إعادة بناء الاعتذار
+            if advance_cycle:
+                missed = (allowed_ids & mosque_ids_set) - set(unvisited)
+                if missed:
+                    fallback_map[khateb.id] = sorted(missed)
+            if unvisited or fallback_map.get(khateb.id):
                 visited_count = 0 if (allowed_ids and len(allowed_ids - visited_set) == 0) else len(visited_set)
                 urgency_map[khateb.id] = self.compute_urgency(khateb, target_friday, visited_count=visited_count)
                 prev_mosque_map[khateb.id] = self.get_previous_week_mosque(khateb.id, target_friday)
 
-        eligible_khatebs = [k for k in available_khatebs if k.id in candidate_map]
+        eligible_khatebs = [
+            k for k in available_khatebs
+            if k.id in candidate_map or k.id in fallback_map
+        ]
         if not eligible_khatebs:
             return {}, []
 
-        mosque_ids_set = {m.id for m in mosques}
         union_mosques = sorted({
-            mid for mids in candidate_map.values() for mid in mids if mid in mosque_ids_set
+            mid for mids in list(candidate_map.values()) + list(fallback_map.values())
+            for mid in mids if mid in mosque_ids_set
         })
         if not union_mosques:
             return {}, eligible_khatebs
@@ -246,18 +261,29 @@ class DistributionEngine:
 
         scale = 1000
         match_bonus = 1_000_000 * scale
+        # عقوبة حواف الإنقاذ أكبر من أي فروق أولوية/تناوب، وأصغر من مكافأة التغطية،
+        # فلا تُستخدم إلا لتغطية مسجد لم يجد خطيباً غير مزار في دورته.
+        fallback_penalty = 1_000 * scale
 
         for i, k in enumerate(eligible_khatebs):
             k_node = 1 + i
             add_edge(src, k_node, 1, 0)
             prev_mid = prev_mosque_map.get(k.id)
-            for mid in candidate_map[k.id]:
+            for mid in candidate_map.get(k.id, []):
                 m_node = mosque_to_node.get(mid)
                 if m_node is None:
                     continue
                 penalty = 50 if mid == prev_mid else 0
                 jitter = random.randint(0, 99)
                 cost = -match_bonus - (urgency_map[k.id] - penalty) * scale + jitter
+                add_edge(k_node, m_node, 1, cost)
+            for mid in fallback_map.get(k.id, []):
+                m_node = mosque_to_node.get(mid)
+                if m_node is None:
+                    continue
+                penalty = 50 if mid == prev_mid else 0
+                # لا نستهلك jitter عشوائياً هنا كي تبقى تسلسلية الاختيار في الوضع الطبيعي مطابقة لما قبل التعديل
+                cost = -match_bonus + fallback_penalty - (urgency_map[k.id] - penalty) * scale
                 add_edge(k_node, m_node, 1, cost)
 
         for mid, m_node in mosque_to_node.items():
@@ -309,6 +335,11 @@ class DistributionEngine:
                     best_assignment[k.id] = union_mosques[v - (num_k + 1)]
                     break
 
+        # التعيينات التي استخدمت حافة إنقاذ تُستثنى من حساب الدورة الحالية
+        self._fallback_pairs = {
+            (kid, mid) for kid, mid in best_assignment.items()
+            if mid in fallback_map.get(kid, [])
+        }
         return best_assignment, eligible_khatebs
 
     def distribute_for_week(self, target_friday):
@@ -365,11 +396,16 @@ class DistributionEngine:
 
         for khateb_id, mosque_id in best_assignment.items():
             k_obj = db.session.get(Khateb, khateb_id)
+            # حافة الإنقاذ تعني أن المسجد استُثني من دورة الخطيب الحالية؛ لا يُحتسب ضمنها
+            cycle_number = (
+                0 if (khateb_id, mosque_id) in self._fallback_pairs
+                else k_obj.current_cycle
+            )
             a = Assignment(
                 khateb_id=khateb_id,
                 mosque_id=mosque_id,
                 week_date=target_friday,
-                cycle_number=k_obj.current_cycle,
+                cycle_number=cycle_number,
                 status='confirmed'
             )
             assignments.append(a)
