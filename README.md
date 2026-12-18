@@ -91,6 +91,8 @@ pip install flask flask-sqlalchemy
 
 # 2. تشغيل النظام
 python3 app.py
+cd /media/storage/Downloads/projects/mosqiy2/mosqiyUN
+./.venv/bin/python app.py
 
 # 3. فتح المتصفح
 # اذهب إلى: http://localhost:5000

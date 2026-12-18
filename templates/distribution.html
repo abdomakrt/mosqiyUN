@@ -11,6 +11,11 @@
                 <h3 class="fw-bold text-dark mb-1 page-title-responsive">
                     <i class="fa-solid fa-calendar-check text-success me-2"></i>
                     جدول توزيع جمعة: <span class="text-success">{{ target_date.strftime('%Y-%m-%d') }}</span>
+                    {% if is_past_date %}
+                    <span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle fs-6 fw-normal align-middle ms-1">
+                        <i class="fa-solid fa-box-archive me-1"></i> سابقة (للعرض والمعلومة فقط)
+                    </span>
+                    {% endif %}
                 </h3>
                 <p class="text-muted small mb-0">نظام التوزيع الذكي يمرر الخطباء على المساجد دورة كاملة ثم ينتقل للدورة التالية تلقائياً</p>
             </div>
@@ -38,6 +43,7 @@
 
                     <!-- صف أزرار الإجراءات الأساسية -->
                     <div class="row g-2 w-100 justify-content-lg-end">
+                        {% if not is_past_date %}
                         <div class="col-12 col-sm-auto">
                             <form method="POST" action="{{ url_for('create_distribution') }}" onsubmit="return confirm('هل تريد إجراء التوزيع الآلي الذكي لهذه الجمعة؟ سيتم تحديث الجدول.');">
                                 <input type="hidden" name="target_date" value="{{ target_date.strftime('%Y-%m-%d') }}">
@@ -46,6 +52,7 @@
                                 </button>
                             </form>
                         </div>
+                        {% endif %}
 
                         <div class="col-6 col-sm-auto">
                             <button type="button" class="btn btn-success btn-sm w-100 btn-touch-mobile shadow-sm px-2 px-sm-3 text-nowrap" onclick="copyWhatsApp()">
@@ -53,14 +60,23 @@
                             </button>
                         </div>
 
-                        {% if has_distribution %}
+                        {% if has_schedule_entry %}
                         <div class="col-6 col-sm-auto">
+                            {% if is_past_date %}
+                            <form method="POST" action="{{ url_for('delete_distribution') }}" onsubmit="return confirm('هل تريد إزالة توزيعة جمعة {{ target_date.strftime('%Y-%m-%d') }} من سجل العرض للتنظيف؟ ستبقى التعيينات السابقة والمساجد المزارة محفوظة دون تغيير.');">
+                                <input type="hidden" name="target_date" value="{{ target_date.strftime('%Y-%m-%d') }}">
+                                <button type="submit" class="btn btn-outline-secondary btn-sm w-100 btn-touch-mobile shadow-sm px-2 px-sm-3 text-nowrap" title="حذف من سجل العرض فقط دون مساس بالتعيينات">
+                                    <i class="fa-solid fa-broom me-1"></i> إزالة من سجل العرض
+                                </button>
+                            </form>
+                            {% else %}
                             <form method="POST" action="{{ url_for('delete_distribution') }}" onsubmit="return confirm('هل أنت متأكد من مسح توزيعة جمعة {{ target_date.strftime('%Y-%m-%d') }} بالكامل؟');">
                                 <input type="hidden" name="target_date" value="{{ target_date.strftime('%Y-%m-%d') }}">
                                 <button type="submit" class="btn btn-outline-danger btn-sm w-100 btn-touch-mobile shadow-sm px-2 px-sm-3 text-nowrap">
                                     <i class="fa-solid fa-trash-can me-1"></i> مسح هذا التوزيع
                                 </button>
                             </form>
+                            {% endif %}
                         </div>
                         {% endif %}
                     </div>
@@ -120,12 +136,12 @@
                     {% endif %}
                 </a>
                 <form method="POST" action="{{ url_for('delete_distribution') }}" class="d-inline"
-                      onsubmit="return confirm('هل تريد مسح توزيعة جمعة {{ item.date_str }} نهائياً؟');">
+                      onsubmit="return confirm('{% if item.is_past %}هل تريد إزالة توزيعة جمعة {{ item.date_str }} من سجل العرض للتنظيف؟ (ستبقى التعيينات السابقة والمساجد المزارة محفوظة){% else %}هل تريد مسح توزيعة جمعة {{ item.date_str }} نهائياً؟{% endif %}');">
                     <input type="hidden" name="target_date" value="{{ item.date_str }}">
                     <input type="hidden" name="redirect_date" value="{{ target_date.strftime('%Y-%m-%d') }}">
                     <button type="submit"
                             class="btn {% if item.is_current_view %}btn-danger{% else %}btn-outline-danger{% endif %} h-100"
-                            title="مسح توزيعة {{ item.date_str }}">
+                            title="{% if item.is_past %}إزالة من سجل العرض (تبقى التعيينات محفوظة){% else %}مسح توزيعة {{ item.date_str }}{% endif %}">
                         <i class="fa-solid fa-trash-can"></i>
                     </button>
                 </form>
@@ -162,7 +178,9 @@
                         <th>الخطيب المكلف</th>
                         <th>رقم الدورة</th>
                         <th>الحالة</th>
+                        {% if not is_past_date %}
                         <th class="text-center" style="width: 140px;">إجراءات</th>
+                        {% endif %}
                     </tr>
                 </thead>
                 <tbody>
@@ -193,6 +211,7 @@
                             </span>
                             {% endif %}
                         </td>
+                        {% if not is_past_date %}
                         <td class="text-center">
                             <div class="dropdown">
                                 <button class="btn btn-light btn-sm dropdown-toggle border" type="button" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}'>
@@ -223,6 +242,7 @@
                                 </ul>
                             </div>
                         </td>
+                        {% endif %}
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -267,6 +287,7 @@
                     </a>
                 </div>
 
+                {% if not is_past_date %}
                 <div class="mobile-item-actions">
                     <button type="button" class="btn btn-outline-primary btn-sm" onclick="openSwapModal({{ a.id }})">
                         <i class="fa-solid fa-right-left"></i> تبديل الخطيب
@@ -284,14 +305,20 @@
                         </button>
                     </form>
                 </div>
+                {% endif %}
             </div>
             {% endfor %}
         </div>
         {% else %}
         <div class="p-4 p-md-5 text-center text-muted">
             <i class="fa-solid fa-calendar-xmark fa-3x mb-3 text-secondary opacity-50"></i>
+            {% if is_past_date %}
+            <h5>لا توجد توزيعة مسجلة لهذه الجمعة السابقة</h5>
+            <p class="small mb-0">الجمعات السابقة للعرض والمعلومة فقط ولا يمكن إنشاء توزيع لها.</p>
+            {% else %}
             <h5>لم يتم إنشاء توزيع لهذه الجمعة بعد</h5>
             <p class="small mb-0">اضغط على زر "توزيع آلي ذكي" أعلاه لتوزيع الخطباء تلقائياً بمراعاة الدورات وعدالة التناوب.</p>
+            {% endif %}
         </div>
         {% endif %}
     </div>
@@ -329,7 +356,7 @@
                             {{ item.reason }}
                         </span>
                         {% set comp_list = unassigned_compatible_map.get(item.mosque.id, {}).get('candidates', []) %}
-                        {% if comp_list %}
+                        {% if not is_past_date and comp_list %}
                         <button type="button" class="btn btn-outline-success btn-sm" onclick="openUnassignedAssignModal({{ item.mosque.id }})">
                             <i class="fa-solid fa-user-plus me-1"></i> تعيين متوافق ({{ comp_list|length }})
                         </button>

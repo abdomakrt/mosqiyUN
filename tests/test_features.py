@@ -360,23 +360,24 @@ class TestRequestedFeatures(unittest.TestCase):
         self.engine.distribute_for_week(future_friday)
         self.engine.distribute_for_week(past_friday)
 
-        # التحقق من ظهور أزرار مسح التوزيع وصفحة الإعدادات المحدثة
+        # التحقق من ظهور أزرار إزالة سجل العرض للماضي مع إخفاء التوزيع الآلي وصفحة الإعدادات المحدثة
         dist_html = self.client.get(f'/distribution?date={past_friday.strftime("%Y-%m-%d")}').get_data(as_text=True)
         self.assertIn('/distribution/delete', dist_html)
-        self.assertIn('مسح هذا التوزيع', dist_html)
+        self.assertIn('إزالة من سجل العرض', dist_html)
+        self.assertNotIn('/distribution/create', dist_html)
 
         settings_html = self.client.get('/settings').get_data(as_text=True)
         self.assertIn('تصفير النظام كله', settings_html)
         self.assertNotIn('/settings/reset/cycles', settings_html)
 
-        # مسح التوزيعة الماضية أثناء الوقوف على التوزيعة المستقبلية
+        # مسح التوزيعة الماضية أثناء الوقوف على التوزيعة المستقبلية: يُحذف سجل العرض وتبقى التعيينات السابقة
         del_resp = self.client.post('/distribution/delete', data={
             'target_date': past_friday.strftime('%Y-%m-%d'),
             'redirect_date': future_friday.strftime('%Y-%m-%d')
         }, follow_redirects=False)
         self.assertEqual(del_resp.status_code, 302)
         self.assertIn(future_friday.strftime('%Y-%m-%d'), del_resp.location)
-        self.assertEqual(Assignment.query.filter_by(week_date=past_friday).count(), 0)
+        self.assertEqual(Assignment.query.filter_by(week_date=past_friday).count(), 3)
         self.assertIsNone(WeeklySchedule.query.filter_by(week_date=past_friday).first())
         self.assertEqual(Assignment.query.filter_by(week_date=future_friday).count(), 3)
 
@@ -1008,6 +1009,120 @@ class TestRequestedFeatures(unittest.TestCase):
         self.assertFalse(self.engine.is_khateb_compatible_for_mosque(
             db.session.get(Khateb, k.id), mosques[0].id, f1 + timedelta(days=7)
         ))
+
+    # 25. الجمعة السابقة للمعلومة فقط وحذفها يحذف سجل العرض فقط مع حفظ التعيينات والمساجد المزارة
+    def test_past_friday_is_read_only_and_delete_preserves_visited_mosques(self):
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=3, num_khatebs=4)
+        self.login_as_admin()
+
+        current_friday = self.engine.get_current_friday()
+        past_friday = current_friday - timedelta(days=14)
+        older_empty_friday = current_friday - timedelta(days=21)
+        ok, _, past_assigns, _ = self.engine.distribute_for_week(past_friday)
+        self.assertTrue(ok)
+        self.assertEqual(len(past_assigns), 3)
+
+        expected_pairs = {a.khateb_id: a.mosque_id for a in past_assigns}
+        sample_assignment = past_assigns[0]
+        sample_khateb = db.session.get(Khateb, sample_assignment.khateb_id)
+        reserve_k = next(k for k in khatebs if k.id not in expected_pairs)
+
+        # 1) واجهة الجمعة السابقة للعرض والمعلومة فقط (بدون أزرار توزيع أو تعديل أو حذف تعيين)
+        past_html = self.client.get(f'/distribution?date={past_friday.strftime("%Y-%m-%d")}').get_data(as_text=True)
+        self.assertIn('سابقة (للعرض والمعلومة فقط)', past_html)
+        self.assertIn('إزالة من سجل العرض', past_html)
+        self.assertNotIn('/distribution/create', past_html)
+        self.assertNotIn(f'/assignment/{sample_assignment.id}/swap', past_html)
+        self.assertNotIn(f'/assignment/{sample_assignment.id}/apologize', past_html)
+        self.assertNotIn(f'/assignment/{sample_assignment.id}/delete', past_html)
+
+        # 2) رفض إنشاء توزيع لجمعة سابقة (فارغة أو موزعة)
+        resp_empty_create = self.client.post('/distribution/create', data={
+            'target_date': older_empty_friday.strftime('%Y-%m-%d')
+        }, follow_redirects=True)
+        self.assertEqual(resp_empty_create.status_code, 200)
+        self.assertEqual(Assignment.query.filter_by(week_date=older_empty_friday).count(), 0)
+        self.assertIsNone(WeeklySchedule.query.filter_by(week_date=older_empty_friday).first())
+
+        resp_past_create = self.client.post('/distribution/create', data={
+            'target_date': past_friday.strftime('%Y-%m-%d')
+        }, follow_redirects=True)
+        self.assertEqual(resp_past_create.status_code, 200)
+
+        # 3) رفض التبديل والاعتذار وحذف التعيين الفردي على الجمعة السابقة
+        self.client.post(f'/assignment/{sample_assignment.id}/swap', data={
+            'selection': f'reserve:{reserve_k.id}'
+        }, follow_redirects=True)
+        self.client.post(f'/assignment/{sample_assignment.id}/apologize', follow_redirects=True)
+        self.client.post(f'/assignment/{sample_assignment.id}/delete', follow_redirects=True)
+        self.client.post('/distribution/assign', data={
+            'target_date': past_friday.strftime('%Y-%m-%d'),
+            'mosque_id': str(mosques[0].id),
+            'khateb_id': str(reserve_k.id),
+        }, follow_redirects=True)
+
+        # التحقق من بقاء التعيينات الماضية مطابقة تماماً دون أي تغيير
+        db.session.expire_all()
+        preserved = Assignment.query.filter_by(week_date=past_friday, status='confirmed').all()
+        self.assertEqual({a.khateb_id: a.mosque_id for a in preserved}, expected_pairs)
+
+        # رفض اعتذار الخطيب عن جمعة سابقة من بوابته
+        self.login_as_khateb(sample_khateb)
+        self.client.post(f'/my/apologize/{sample_assignment.id}', follow_redirects=True)
+        self.assertEqual(
+            db.session.get(Assignment, sample_assignment.id).status,
+            'confirmed'
+        )
+
+        # 4) حذف توزيعة الجمعة السابقة من سجل العرض للتنظيف مع بقاء التعيينات والمساجد المزارة محفوظة
+        self.login_as_admin()
+        self.client.post('/distribution/delete', data={
+            'target_date': past_friday.strftime('%Y-%m-%d'),
+            'redirect_date': current_friday.strftime('%Y-%m-%d'),
+        }, follow_redirects=True)
+
+        self.assertIsNone(WeeklySchedule.query.filter_by(week_date=past_friday).first())
+        self.assertEqual(Assignment.query.filter_by(week_date=past_friday, status='confirmed').count(), 3)
+
+        # المساجد المزارة لكل خطيب في الدورة لا تزال محفوظة ولا تُعاد في التوزيع القادم
+        for kid, mid in expected_pairs.items():
+            k_obj = db.session.get(Khateb, kid)
+            self.assertIn(mid, k_obj.get_visited_mosques_in_cycle())
+
+        ok_curr, _, curr_assigns, _ = self.engine.distribute_for_week(current_friday)
+        self.assertTrue(ok_curr)
+        for a in curr_assigns:
+            if a.khateb_id in expected_pairs:
+                self.assertNotEqual(a.mosque_id, expected_pairs[a.khateb_id])
+
+        # 5) التحقق من حد يوم الجمعة نفسه مقابل اليوم التالي (مثال 18-12 مقابل 19-12)
+        from unittest.mock import patch
+        from datetime import date as real_date
+
+        class SameFridayDate(real_date):
+            @classmethod
+            def today(cls):
+                return current_friday
+
+        class NextDayDate(real_date):
+            @classmethod
+            def today(cls):
+                return current_friday + timedelta(days=1)
+
+        with patch('app.date', SameFridayDate):
+            same_day_html = self.client.get(
+                f'/distribution?date={current_friday.strftime("%Y-%m-%d")}'
+            ).get_data(as_text=True)
+            self.assertNotIn('سابقة (للعرض والمعلومة فقط)', same_day_html)
+            self.assertIn('مسح هذا التوزيع', same_day_html)
+
+        with patch('app.date', NextDayDate):
+            next_day_html = self.client.get(
+                f'/distribution?date={current_friday.strftime("%Y-%m-%d")}'
+            ).get_data(as_text=True)
+            self.assertIn('سابقة (للعرض والمعلومة فقط)', next_day_html)
+            self.assertIn('إزالة من سجل العرض', next_day_html)
+            self.assertNotIn('/distribution/create', next_day_html)
 
 
 if __name__ == '__main__':

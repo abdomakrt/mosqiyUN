@@ -651,26 +651,29 @@ def distribution():
     unassigned_mosques = get_unassigned_mosques(assignments, apologized_assignments, sched)
     whatsapp_text = build_whatsapp_schedule_text(target_date, assignments, unassigned_mosques, reserve_khatebs)
 
-    swap_options_map = {}
-    for a in assignments:
-        swap_options_map[a.id] = {
-            'mosque_name': a.mosque.name if a.mosque else '',
-            'khateb_name': a.khateb.name if a.khateb else '',
-            'status': a.status,
-            **engine.get_compatible_swap_options(a.id)
-        }
+    today_d = date.today()
+    is_past_date = (target_date < today_d)
 
+    swap_options_map = {}
     unassigned_compatible_map = {}
-    for item in unassigned_mosques:
-        mid = item['mosque'].id
-        unassigned_compatible_map[mid] = {
-            'mosque_name': item['mosque'].name,
-            'candidates': engine.get_compatible_reserves_for_mosque(mid, target_date)
-        }
+    if not is_past_date:
+        for a in assignments:
+            swap_options_map[a.id] = {
+                'mosque_name': a.mosque.name if a.mosque else '',
+                'khateb_name': a.khateb.name if a.khateb else '',
+                'status': a.status,
+                **engine.get_compatible_swap_options(a.id)
+            }
+
+        for item in unassigned_mosques:
+            mid = item['mosque'].id
+            unassigned_compatible_map[mid] = {
+                'mosque_name': item['mosque'].name,
+                'candidates': engine.get_compatible_reserves_for_mosque(mid, target_date)
+            }
 
     # جميع الأسابيع الموزعة سابقاً مع إحصائياتها للفلترة والتنقل السريع
     all_schedules, schedule_items = get_schedule_summaries(selected_date=target_date)
-    today_d = date.today()
     current_friday = engine.get_current_friday()
     prev_friday = target_date - timedelta(days=7)
     date_filter = request.args.get('filter', 'all')
@@ -684,6 +687,8 @@ def distribution():
         swap_options_map=swap_options_map,
         unassigned_compatible_map=unassigned_compatible_map,
         has_distribution=bool(assignments or apologized_assignments or sched),
+        has_schedule_entry=bool(sched),
+        is_past_date=is_past_date,
         reserve_khatebs=reserve_khatebs,
         whatsapp_text=whatsapp_text,
         all_schedules=all_schedules,
@@ -700,9 +705,17 @@ def distribution():
 def create_distribution():
     date_str = request.form.get('target_date')
     if date_str:
-        target_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+        try:
+            target_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+        except ValueError:
+            flash('صيغة التاريخ غير صالحة', 'danger')
+            return redirect(url_for('distribution'))
     else:
         target_date = engine.get_current_friday()
+
+    if target_date < date.today():
+        flash('لا يمكن إنشاء أو إعادة توزيع جمعة سابقة مضى يومها؛ التوزيعات السابقة للعرض والمعلومة فقط.', 'warning')
+        return redirect(url_for('distribution', date=target_date.strftime('%Y-%m-%d')))
 
     success, msg, assignments, reserve_khatebs = engine.distribute_for_week(target_date)
     flash(msg, 'success' if success else 'danger')
@@ -711,7 +724,7 @@ def create_distribution():
 @app.route('/distribution/delete', methods=['POST'])
 @admin_required
 def delete_distribution():
-    """مسح توزيعة جمعة محددة بالكامل (في المستقبل أو الماضي)"""
+    """مسح توزيعة جمعة: للقادمة/الحالية يحذف التعيينات والجدول، وللسابقة يحذف سجل العرض فقط مع حفظ التعيينات والمساجد المزارة"""
     date_str = request.form.get('target_date', '').strip()
     redirect_date = request.form.get('redirect_date', '').strip()
     if not date_str:
@@ -724,14 +737,23 @@ def delete_distribution():
         flash('صيغة التاريخ غير صالحة', 'danger')
         return redirect(url_for('distribution'))
 
-    deleted_assignments = Assignment.query.filter_by(week_date=target_date).delete()
-    deleted_sched = WeeklySchedule.query.filter_by(week_date=target_date).delete()
-    db.session.commit()
-
-    if deleted_assignments or deleted_sched:
-        flash(f'تم مسح توزيعة جمعة {date_str} بنجاح ({deleted_assignments} تعيين)', 'info')
+    if target_date < date.today():
+        # جمعة سابقة مضى يومها: نحذف سجل العرض الأسبوعي فقط لتنظيف القائمة دون مسح التعيينات التاريخية
+        deleted_sched = WeeklySchedule.query.filter_by(week_date=target_date).delete()
+        db.session.commit()
+        if deleted_sched:
+            flash(f'تم إزالة توزيعة جمعة {date_str} من سجل العرض بنجاح مع الإبقاء على التعيينات السابقة والمساجد المزارة محفوظة', 'info')
+        else:
+            flash(f'سجل العرض لجمعة {date_str} مُزال مسبقاً؛ التعيينات السابقة محفوظة كما هي', 'warning')
     else:
-        flash(f'لا توجد توزيعة مسجلة ليوم جمعة {date_str}', 'warning')
+        deleted_assignments = Assignment.query.filter_by(week_date=target_date).delete()
+        deleted_sched = WeeklySchedule.query.filter_by(week_date=target_date).delete()
+        db.session.commit()
+
+        if deleted_assignments or deleted_sched:
+            flash(f'تم مسح توزيعة جمعة {date_str} بنجاح ({deleted_assignments} تعيين)', 'info')
+        else:
+            flash(f'لا توجد توزيعة مسجلة ليوم جمعة {date_str}', 'warning')
 
     if redirect_date and redirect_date != date_str:
         return redirect(url_for('distribution', date=redirect_date))
@@ -741,6 +763,10 @@ def delete_distribution():
 @admin_required
 def admin_apologize_assignment(assignment_id):
     """تسجيل اعتذار خطيب من قبل الإدارة والبحث عن بديل تلقائياً"""
+    a = db.session.get(Assignment, assignment_id)
+    if a and a.week_date < date.today():
+        flash('لا يمكن تسجيل اعتذار على جمعة سابقة مضى يومها؛ الجمعات السابقة للمعلومة فقط.', 'warning')
+        return redirect(url_for('distribution', date=a.week_date.strftime('%Y-%m-%d')))
     success, msg, replacement = engine.apologize_and_reassign(assignment_id)
     flash(msg, 'success' if success else 'warning')
     a = db.session.get(Assignment, assignment_id)
@@ -752,6 +778,9 @@ def admin_swap_assignment(assignment_id):
     """تبديل يدوي لخطيب في التوزيع مقيّد بالخيارات المتوافقة فقط"""
     a = db.session.get(Assignment, assignment_id)
     date_str = a.week_date.strftime('%Y-%m-%d') if a else None
+    if a and a.week_date < date.today():
+        flash('لا يمكن تعديل أو تبديل خطيب في جمعة سابقة مضى يومها؛ الجمعات السابقة للمعلومة فقط.', 'warning')
+        return redirect(url_for('distribution', date=date_str))
     selection = request.form.get('selection', '').strip()
     if ':' not in selection:
         flash('يرجى اختيار خطيب متوافق للتبديل', 'warning')
@@ -777,6 +806,16 @@ def admin_assign_unassigned_mosque():
         flash('بيانات التعيين غير مكتملة', 'danger')
         return redirect(url_for('distribution', date=date_str or None))
 
+    try:
+        parsed_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+    except ValueError:
+        flash('صيغة التاريخ غير صالحة', 'danger')
+        return redirect(url_for('distribution'))
+
+    if parsed_date < date.today():
+        flash('لا يمكن التعيين اليدوي لجمعة سابقة مضى يومها؛ الجمعات السابقة للمعلومة فقط.', 'warning')
+        return redirect(url_for('distribution', date=date_str))
+
     success, msg = engine.manual_assign_to_unassigned_mosque(
         int(mosque_id_str), date_str, int(khateb_id_str)
     )
@@ -789,6 +828,9 @@ def delete_assignment(assignment_id):
     a = db.session.get(Assignment, assignment_id)
     if a:
         date_str = a.week_date.strftime('%Y-%m-%d')
+        if a.week_date < date.today():
+            flash('لا يمكن حذف تعيين من جمعة سابقة مضى يومها لأن التعيينات السابقة تبقى محفوظة في سجل الخطباء والمساجد المزارة.', 'warning')
+            return redirect(url_for('distribution', date=date_str))
         db.session.delete(a)
         db.session.commit()
         flash('تم حذف التعيين', 'info')
@@ -878,6 +920,10 @@ def my_apologize(assignment_id):
         flash('تعيين غير صالح', 'danger')
         return redirect(url_for('my_portal'))
 
+    if a.week_date < date.today():
+        flash('لا يمكن تسجيل اعتذار على جمعة سابقة مضى يومها.', 'warning')
+        return redirect(url_for('my_portal'))
+
     success, msg, replacement = engine.apologize_and_reassign(assignment_id)
     flash('تم تسجيل اعتذارك بنجاح وإشعار النظام للبحث عن بديل.', 'info')
     return redirect(url_for('my_portal'))
@@ -889,6 +935,10 @@ def my_undo_apologize(assignment_id):
     a = db.session.get(Assignment, assignment_id)
     if not a or a.khateb_id != khateb.id:
         flash('تعيين غير صالح', 'danger')
+        return redirect(url_for('my_portal'))
+
+    if a.week_date < date.today():
+        flash('لا يمكن التراجع عن اعتذار لجمعة سابقة مضى يومها.', 'warning')
         return redirect(url_for('my_portal'))
 
     success, msg = engine.undo_apology(assignment_id)
