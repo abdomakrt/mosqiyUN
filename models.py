@@ -57,6 +57,7 @@ class Khateb(db.Model):
     is_active = db.Column(db.Integer, default=0)  # 0: بانتظار موافقة المدير، 1: مفعّل
     availability_mode = db.Column(db.String(20), default='always')  # 'always' / 'alternate'
     alternate_offset = db.Column(db.Integer, default=0)  # 0 أو 1 لتحديد الجمع الفردية/الزوجية
+    skip_rest_rotation = db.Column(db.Boolean, default=False, server_default=db.text('0'), nullable=False)  # لا يدخل في دورات الراحة (يخطب كل جمعة)
     unavailable_dates = db.Column(db.Text, default='[]')  # JSON: تواريخ جمع محددة غير متاح فيها
     forbidden_mosques = db.Column(db.Text, default='[]')  # JSON: معرفات المساجد المستثناة
     initial_visited_mosques = db.Column(db.Text, default='[]')  # JSON: مساجد زارها قبل التسجيل تُحسب في الدورة الأولى
@@ -208,6 +209,7 @@ class Khateb(db.Model):
             'is_active': self.is_active,
             'availability_mode': self.availability_mode,
             'alternate_offset': self.alternate_offset,
+            'skip_rest_rotation': bool(self.skip_rest_rotation),
             'forbidden_mosques': self.get_forbidden_mosques(),
             'initial_visited_mosques': self.get_initial_visited_mosques(),
             'unavailable_dates': self.get_unavailable_dates(),

@@ -7,14 +7,17 @@ import json
 import random
 from collections import deque
 from datetime import date, datetime, timedelta
-from models import db, Mosque, Khateb, Assignment, WeeklySchedule
+from models import db, Mosque, Khateb, Assignment, WeeklySchedule, get_friday_week_index
 
 
 class DistributionEngine:
     """محرك التوزيع الذكي للخطباء على المساجد"""
 
-    ALTERNATE_PRIORITY_BONUS = 20
+    # أُزيلت أولوية التناوب الخاصة حتى يدخل الخطيب التناوبي في دورات الراحة كالخطيب الدائم
+    ALTERNATE_PRIORITY_BONUS = 0
     APOLOGY_PRIORITY_BONUS = 20
+    # أولوية أعلى من أقصى مجموع ممكن للراحات والتناوب والاعتذار (~172) وأقل من عقوبة الإنقاذ (1000)
+    NO_REST_PRIORITY_BONUS = 250
 
     def __init__(self):
         pass
@@ -61,7 +64,8 @@ class DistributionEngine:
     def compute_urgency(self, khateb, target_date, visited_count=0):
         """
         حساب درجة أولوية الخطيب للخطبة في جمعة محددة:
-        - الخطيب بالتناوب (جمعة يخطب وجمعة لا) يحصل على أولوية أعلى (+20)
+        - الخطيب بالتناوب (جمعة وجمعة) يُعامل كالخطيب الدائم في حساب الراحة ليدخل في دورات الراحة مثله
+        - الخطيب المستثنى من دورات الراحة يحصل على أولوية دائمة (+250) ليخطب كل جمعة
         - الخطيب الذي اعتذر سابقاً ولم يخطب بعد اعتذاره يحصل على أولوية أعلى (+20)
         - أولوية قصوى لمن ارتاح مؤخراً (+ cr * 12) لمنع استمراره في الراحة
         - موازنة الراحات في آخر 6 أسابيع موزّعة (+ recent_rests * 6) لمنع تكرر الراحة للخطيب الدائم قبل غيره
@@ -71,8 +75,9 @@ class DistributionEngine:
         cp, cr = self.compute_rest_stats(khateb.id, target_date)
         recent_rests = self.get_recent_rest_count(khateb.id, target_date)
         alt_bonus = self.ALTERNATE_PRIORITY_BONUS if khateb.availability_mode == 'alternate' else 0
+        no_rest_bonus = self.NO_REST_PRIORITY_BONUS if khateb.skip_rest_rotation else 0
         apology_bonus = self.APOLOGY_PRIORITY_BONUS if self.has_recent_uncompensated_apology(khateb, target_date) else 0
-        return (cr * 12) - (cp * 4) + (recent_rests * 6) + alt_bonus + apology_bonus - (visited_count // 3)
+        return (cr * 12) - (cp * 4) + (recent_rests * 6) + alt_bonus + no_rest_bonus + apology_bonus - (visited_count // 3)
 
     @staticmethod
     def get_current_friday():
@@ -91,14 +96,35 @@ class DistributionEngine:
         return target_date + timedelta(days=7)
 
     @staticmethod
+    def is_week_in_khateb_schedule(khateb, target_date):
+        """هل تقع الجمعة ضمن جدول التوفر الدوري للخطيب (يتجاهل أسابيع إيقاف التناوب فقط)"""
+        if khateb and khateb.availability_mode == 'alternate':
+            week_idx = get_friday_week_index(target_date)
+            offset = khateb.alternate_offset or 0
+            return ((week_idx + offset) % 2) == 0
+        return True
+
+    @staticmethod
     def compute_rest_stats(khateb_id, target_date):
         """
         حساب إحصائيات الخطبة والراحة المتتالية للخطيب قبل التاريخ المستهدف
         يرجع: (consecutive_preach, consecutive_rest)
+        مع تجاهل أسابيع إيقاف التناوب حتى يُعامل الخطيب التناوبي كالدائم تماماً في دورات الراحة.
         """
+        if isinstance(target_date, str):
+            target_date = datetime.strptime(target_date, '%Y-%m-%d').date()
+        elif isinstance(target_date, datetime):
+            target_date = target_date.date()
+
+        khateb = db.session.get(Khateb, khateb_id)
         cur_date = target_date - timedelta(days=7)
         history = []
-        for _ in range(8):
+        steps = 0
+        while len(history) < 8 and steps < 24:
+            steps += 1
+            if not DistributionEngine.is_week_in_khateb_schedule(khateb, cur_date):
+                cur_date -= timedelta(days=7)
+                continue
             a = Assignment.query.filter(
                 Assignment.khateb_id == khateb_id,
                 Assignment.week_date == cur_date,
@@ -126,8 +152,8 @@ class DistributionEngine:
     @staticmethod
     def get_recent_rest_count(khateb_id, target_date, window=6):
         """
-        حساب عدد الأسابيع التي لم يخطب فيها الخطيب من آخر (window) أسابيع موزّعة فعلياً قبل التاريخ المستهدف،
-        لمنع تكرر حصول الخطيب الدائم على راحتين متقاربتين قبل أن يرتاح بقية الخطباء.
+        حساب عدد الأسابيع التي لم يخطب فيها الخطيب من آخر (window) أسابيع موزّعة فعلياً
+        ضمن جدول توفره الدوري قبل التاريخ المستهدف، لتحقيق عدالة الراحات بين الدائم والتناوبي.
         """
         if isinstance(target_date, str):
             target_date = datetime.strptime(target_date, '%Y-%m-%d').date()
@@ -145,7 +171,12 @@ class DistributionEngine:
                 WeeklySchedule.week_date < target_date
             ).distinct().all()
         }
-        recent_weeks = sorted(assign_weeks | sched_weeks, reverse=True)[:window]
+        khateb = db.session.get(Khateb, khateb_id)
+        candidate_weeks = [
+            w for w in sorted(assign_weeks | sched_weeks, reverse=True)
+            if DistributionEngine.is_week_in_khateb_schedule(khateb, w)
+        ]
+        recent_weeks = candidate_weeks[:window]
         if not recent_weeks:
             return 0
 

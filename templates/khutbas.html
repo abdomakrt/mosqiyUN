@@ -178,6 +178,13 @@
                                 <i class="fa-solid fa-calendar-xmark me-1"></i> {{ k.get_unavailable_dates()|length }} جمعات غياب
                             </div>
                             {% endif %}
+                            {% if k.skip_rest_rotation %}
+                            <div class="mt-1">
+                                <span class="badge bg-warning-subtle text-dark border border-warning-subtle">
+                                    <i class="fa-solid fa-ban me-1"></i> بدون راحة
+                                </span>
+                            </div>
+                            {% endif %}
                         </td>
                         <td>
                             <span class="badge badge-cycle">{{ k.get_cycle_label() }}</span>
@@ -273,6 +280,9 @@
                     {% if k.get_forbidden_mosques() %}
                     <span class="badge bg-secondary-subtle text-secondary border">مستثنى {{ k.get_forbidden_mosques()|length }}</span>
                     {% endif %}
+                    {% if k.skip_rest_rotation %}
+                    <span class="badge bg-warning-subtle text-dark border border-warning-subtle">بدون راحة</span>
+                    {% endif %}
                 </div>
 
                 <!-- أزرار الإجراءات المباشرة على الجوال -->
@@ -352,6 +362,16 @@
                     </div>
 
                     {{ render_availability_fields('km', 'always', offset_next, offset_next, offset_after_next, next_friday, after_next_friday) }}
+
+                    <div class="mb-3">
+                        <div class="form-check check-tile">
+                            <input class="form-check-input" type="checkbox" name="skip_rest_rotation" value="1" id="km_skip_rest_rotation">
+                            <label class="form-check-label w-100" for="km_skip_rest_rotation">
+                                <span class="fw-bold d-block">لا يدخل في دورات الراحة (يخطب كل جمعة)</span>
+                                <small class="text-muted">عند التفعيل يحصل الخطيب على أولوية دائمة في التوزيع الأسبوعي ولا يُدرج ضمن تناوب الراحة، مع بقاء جميع الخصائص الأخرى (الاعتذار، الغياب المسبق، استثناء المساجد، والدورات) كما هي.</small>
+                            </label>
+                        </div>
+                    </div>
 
                     {{ render_unavailable_fridays_picker('km', upcoming_fridays, extended_fridays, []) }}
 
@@ -452,6 +472,7 @@ function resetUnifiedModalForm() {
 
     document.querySelectorAll('#khatebModal .unavailable-date-cb').forEach(cb => { cb.checked = false; });
     document.querySelectorAll('#khatebModal .forbidden-mosque-cb').forEach(cb => { cb.checked = false; });
+    document.getElementById('km_skip_rest_rotation').checked = false;
     document.querySelectorAll('#khatebModal .initial-visited-cb').forEach(cb => {
         cb.checked = false;
         cb.disabled = false;
@@ -523,6 +544,7 @@ function openEditKhatebModal(khatebId) {
     const modeSelect = document.getElementById('km_availability_mode');
     modeSelect.value = data.availability_mode || 'always';
     document.getElementById('km_alternate_offset').value = String(data.alternate_offset ?? DEFAULT_OFFSET_NEXT);
+    document.getElementById('km_skip_rest_rotation').checked = Boolean(data.skip_rest_rotation);
     syncAlternateVisibility(modeSelect);
 
     (data.unavailable_dates || []).forEach(dStr => {

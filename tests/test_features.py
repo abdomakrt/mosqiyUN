@@ -441,30 +441,71 @@ class TestRequestedFeatures(unittest.TestCase):
         for m in mosques:
             self.assertIn(m.name, html_f2)
 
-    # 10. الخطيب بالتناوب (جمعة وجمعة) يحصل على أولوية أعلى للخطبة في جمعته المتاحة
-    def test_alternate_khateb_gets_higher_priority_than_always(self):
+    # 10. الخطيب بالتناوب (جمعة وجمعة) يدخل في دورات الراحة كالخطيب الدائم ولا يحصل على أولوية زائفة من أسبوع التوقف
+    def test_alternate_khateb_enters_rest_rotation_like_always(self):
         mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=2, num_khatebs=4)
         ctx = get_friday_selection_context()
-        target_friday = ctx['next_friday']
+        f1 = ctx['next_friday']
+        f2 = f1 + timedelta(days=7)
+        f3 = f2 + timedelta(days=7)
 
-        # جعل الخطيب الرابع بنظام التناوب (متاح في الجمعة القادمة)
+        # جعل الخطيب الرابع بنظام التناوب (متاح في f1 و f3، ومتوقف في f2)
         alt_khateb = khatebs[3]
         alt_khateb.availability_mode = 'alternate'
         alt_khateb.alternate_offset = ctx['offset_next']
         db.session.commit()
 
-        # التحقق من تفوق درجة الأولوية للخطيب بالتناوب مقارنة بالخطيب المتاح كل أسبوع
-        alt_score = self.engine.compute_urgency(alt_khateb, target_friday)
-        always_score = self.engine.compute_urgency(khatebs[0], target_friday)
-        self.assertGreater(alt_score, always_score)
+        # بدون سجل سابق: تتساوى درجة الأولوية تماماً مع الخطيب الدائم
+        self.assertEqual(
+            self.engine.compute_urgency(alt_khateb, f1),
+            self.engine.compute_urgency(khatebs[0], f1)
+        )
 
-        # مع وجود 2 مسجد و 4 خطباء (2 احتياط)، يجب تعيين الخطيب بالتناوب في جمعته المتاحة
-        ok, msg, assignments, reserves = self.engine.distribute_for_week(target_friday)
-        self.assertTrue(ok)
-        assigned_ids = {a.khateb_id for a in assignments}
-        reserve_ids = {r.id for r in reserves}
-        self.assertIn(alt_khateb.id, assigned_ids)
-        self.assertNotIn(alt_khateb.id, reserve_ids)
+        # محاكاة خطبة التناوبي في f1 (مع توقفه الدوري في f2) وخطبة الدائم في f1 و f2
+        db.session.add(Assignment(
+            khateb_id=alt_khateb.id, mosque_id=mosques[0].id,
+            week_date=f1, cycle_number=1, status='confirmed'
+        ))
+        db.session.add(Assignment(
+            khateb_id=khatebs[0].id, mosque_id=mosques[1].id,
+            week_date=f1, cycle_number=1, status='confirmed'
+        ))
+        db.session.add(Assignment(
+            khateb_id=khatebs[0].id, mosque_id=mosques[0].id,
+            week_date=f2, cycle_number=1, status='confirmed'
+        ))
+        db.session.add(WeeklySchedule(week_date=f1))
+        db.session.add(WeeklySchedule(week_date=f2))
+        db.session.commit()
+
+        # في f3 لا يُحسب أسبوع توقف التناوبي (f2) كراحة له
+        self.assertEqual(self.engine.compute_rest_stats(alt_khateb.id, f3), (1, 0))
+        self.assertEqual(self.engine.get_recent_rest_count(alt_khateb.id, f3), 0)
+        self.assertEqual(self.engine.get_recent_rest_count(khatebs[0].id, f3), 0)
+        # لا يحصل التناوبي على أي مكافأة أولوية إضافية مقارنة بالدائم الذي خطب في آخر جمعة متاحة له
+        self.assertGreaterEqual(
+            self.engine.compute_urgency(alt_khateb, f3),
+            self.engine.compute_urgency(khatebs[0], f3)
+        )
+        self.assertEqual(self.engine.compute_urgency(alt_khateb, f3), -4)
+
+        # على مدى 16 أسبوعاً بوجود فائض خطباء (2 مساجد و4 خطباء)، يجب أن يدخل التناوبي الراحة فعلياً في جمعاته المتاحة
+        Assignment.query.delete()
+        WeeklySchedule.query.delete()
+        db.session.commit()
+        random.seed(123)
+        alt_active_weeks = 0
+        alt_rest_weeks = 0
+        for i in range(16):
+            week_d = f1 + timedelta(days=7 * i)
+            ok, msg, assigns, reserves = self.engine.distribute_for_week(week_d)
+            self.assertTrue(ok, msg)
+            if alt_khateb.is_available_for_date(week_d):
+                alt_active_weeks += 1
+                if alt_khateb.id in {r.id for r in reserves}:
+                    alt_rest_weeks += 1
+        self.assertEqual(alt_active_weeks, 8)
+        self.assertGreater(alt_rest_weeks, 0)
 
     # 11. الخطيب الذي اعتذر يحصل على أولوية أعلى في الجمعة التالية ثم تعود أولويته للوضع الطبيعي بعد أن يخطب
     def test_apologized_khateb_gets_higher_priority_next_week(self):
@@ -1123,6 +1164,138 @@ class TestRequestedFeatures(unittest.TestCase):
             self.assertIn('سابقة (للعرض والمعلومة فقط)', next_day_html)
             self.assertIn('إزالة من سجل العرض', next_day_html)
             self.assertNotIn('/distribution/create', next_day_html)
+
+    def test_skip_rest_rotation_admin_ui_and_persistence(self):
+        """التحقق من حفظ وعرض خيار استثناء الخطيب من دورات الراحة وعدم تأثره بملف الخطيب الشخصي"""
+        self.login_as_admin()
+
+        # إضافة خطيب جديد مع تفعيل خيار عدم الدخول في دورات الراحة
+        resp = self.client.post('/khateb/add', data={
+            'name': 'الشيخ سعيد الدائم',
+            'phone': '0509990001',
+            'password': '123456',
+            'availability_mode': 'always',
+            'skip_rest_rotation': '1',
+        }, follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
+        k = Khateb.query.filter_by(phone='0509990001').first()
+        self.assertIsNotNone(k)
+        self.assertTrue(k.skip_rest_rotation)
+
+        page_html = self.client.get('/khutbas').get_data(as_text=True)
+        self.assertIn('km_skip_rest_rotation', page_html)
+        self.assertIn('بدون راحة', page_html)
+        self.assertIn('"skip_rest_rotation": true', page_html)
+
+        # إلغاء التفعيل من شاشة التعديل
+        self.client.post(f'/khateb/{k.id}/edit', data={
+            'name': k.name,
+            'phone': k.phone,
+            'availability_mode': 'always',
+        }, follow_redirects=True)
+        db.session.refresh(k)
+        self.assertFalse(k.skip_rest_rotation)
+
+        # إعادة التفعيل من شاشة التعديل
+        self.client.post(f'/khateb/{k.id}/edit', data={
+            'name': k.name,
+            'phone': k.phone,
+            'availability_mode': 'always',
+            'skip_rest_rotation': '1',
+        }, follow_redirects=True)
+        db.session.refresh(k)
+        self.assertTrue(k.skip_rest_rotation)
+
+        # تحديث الخطيب لملفه الشخصي لا يمسح إعداد الإدارة
+        self.login_as_khateb(k)
+        self.client.post('/my/profile', data={
+            'availability_mode': 'always',
+            'cycle_topic': 'الصبر',
+        }, follow_redirects=True)
+        db.session.refresh(k)
+        self.assertTrue(k.skip_rest_rotation)
+
+        # التحقق من أن to_dict يعكس الحقل
+        self.assertTrue(k.to_dict()['skip_rest_rotation'])
+
+    def test_skip_rest_rotation_preaches_every_week_and_allows_apology(self):
+        """الخطيب المستثنى من دورات الراحة يخطب كل جمعة مع بقاء الغياب المسبق والاعتذار والبديل كما هي"""
+        random.seed(42)
+        mosques, khatebs = self.create_mosques_and_khatebs(num_mosques=3, num_khatebs=6)
+        k_no_rest = khatebs[0]
+        k_no_rest.skip_rest_rotation = True
+        db.session.commit()
+
+        start_friday = self.engine.get_current_friday()
+        # 8 أسابيع متتالية (أكثر من دورتين كاملتين) مع وجود 3 خطباء احتياط أسبوعياً
+        for i in range(8):
+            week_d = start_friday + timedelta(days=7 * i)
+            ok, msg, assigns, reserves = self.engine.distribute_for_week(week_d)
+            self.assertTrue(ok, msg)
+            assigned_ids = {a.khateb_id for a in assigns}
+            reserve_ids = {r.id for r in reserves}
+            self.assertIn(k_no_rest.id, assigned_ids, f"يجب أن يخطب في الأسبوع {i + 1}")
+            self.assertNotIn(k_no_rest.id, reserve_ids)
+
+        # الغياب المسبق لظرف طارئ ما زال يعمل بشكل طبيعي
+        week_9 = start_friday + timedelta(days=7 * 8)
+        k_no_rest.set_unavailable_dates([week_9.strftime('%Y-%m-%d')])
+        db.session.commit()
+        ok9, msg9, assigns9, reserves9 = self.engine.distribute_for_week(week_9)
+        self.assertTrue(ok9, msg9)
+        self.assertNotIn(k_no_rest.id, {a.khateb_id for a in assigns9})
+        self.assertNotIn(k_no_rest.id, {r.id for r in reserves9})
+
+        # يعود للخطابة مباشرة في الأسبوع العاشر، ويمكنه الاعتذار بعد التوزيع ويعوّض من الاحتياط
+        week_10 = start_friday + timedelta(days=7 * 9)
+        ok10, msg10, assigns10, _ = self.engine.distribute_for_week(week_10)
+        self.assertTrue(ok10, msg10)
+        target_a = next((a for a in assigns10 if a.khateb_id == k_no_rest.id), None)
+        self.assertIsNotNone(target_a)
+
+        ap_ok, ap_msg, replacement = self.engine.apologize_and_reassign(target_a.id)
+        self.assertTrue(ap_ok, ap_msg)
+        self.assertIsNotNone(replacement)
+        self.assertNotEqual(replacement.id, k_no_rest.id)
+        self.assertEqual(db.session.get(Assignment, target_a.id).status, 'apologized')
+
+        # أولوية عدم الراحة تبقى أقل من عقوبة حافة الإنقاذ (لا تكسر الدورة أمام خطيب غير مزار)
+        self.assertLess(self.engine.NO_REST_PRIORITY_BONUS, 1000)
+
+    def test_ensure_schema_adds_skip_rest_rotation_column(self):
+        """ترحيل قاعدة بيانات قديمة بدون عمود skip_rest_rotation يضيفه تلقائياً بقيمة افتراضية 0"""
+        import os
+        import sqlite3
+        import tempfile
+        from app import ensure_schema
+
+        fd, tmp_db = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        try:
+            conn = sqlite3.connect(tmp_db)
+            conn.execute("""
+                CREATE TABLE khateb (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    phone TEXT NOT NULL
+                )
+            """)
+            conn.execute("INSERT INTO khateb (id, name, phone) VALUES (1, 'خطيب قديم', '0501112223')")
+            conn.commit()
+            conn.close()
+
+            ensure_schema(tmp_db)
+
+            conn = sqlite3.connect(tmp_db)
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(khateb)").fetchall()]
+            val = conn.execute("SELECT skip_rest_rotation FROM khateb WHERE id = 1").fetchone()[0]
+            conn.close()
+
+            self.assertIn('skip_rest_rotation', cols)
+            self.assertEqual(val, 0)
+        finally:
+            if os.path.exists(tmp_db):
+                os.remove(tmp_db)
 
 
 if __name__ == '__main__':

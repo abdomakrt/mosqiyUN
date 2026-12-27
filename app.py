@@ -365,6 +365,7 @@ def khutbas():
             'phone': k.phone,
             'availability_mode': k.availability_mode,
             'alternate_offset': k.alternate_offset if k.alternate_offset in (0, 1) else friday_ctx['offset_next'],
+            'skip_rest_rotation': bool(k.skip_rest_rotation),
             'unavailable_dates': k.get_unavailable_dates(),
             'forbidden_mosques': k.get_forbidden_mosques(),
             'initial_visited_mosques': k.get_visited_mosques_in_cycle(),
@@ -394,6 +395,7 @@ def add_khateb():
         availability_mode = 'always'
     alternate_offset_raw = request.form.get('alternate_offset')
     alternate_offset = int(alternate_offset_raw) if alternate_offset_raw in ('0', '1') else friday_ctx['offset_next']
+    skip_rest_rotation = request.form.get('skip_rest_rotation') == '1'
     forbidden = [int(x) for x in request.form.getlist('forbidden_mosques') if x.isdigit()]
     initial_visited = [int(x) for x in request.form.getlist('initial_visited_mosques') if x.isdigit()]
     unavailable_dates = parse_unavailable_dates_from_form(request.form)
@@ -413,6 +415,7 @@ def add_khateb():
         is_active=1,  # مفعّل مباشرة إذا أضافه المدير
         availability_mode=availability_mode,
         alternate_offset=alternate_offset,
+        skip_rest_rotation=skip_rest_rotation,
         forbidden_mosques=json.dumps(sorted(list(set(forbidden)))),
         initial_visited_mosques=json.dumps(sorted(list(set(initial_visited)))),
         unavailable_dates=json.dumps(unavailable_dates),
@@ -452,6 +455,7 @@ def edit_khateb(khateb_id):
     alternate_offset_raw = request.form.get('alternate_offset')
     if alternate_offset_raw in ('0', '1'):
         khateb.alternate_offset = int(alternate_offset_raw)
+    khateb.skip_rest_rotation = request.form.get('skip_rest_rotation') == '1'
 
     new_password = request.form.get('password', '').strip()
     if new_password:
@@ -1363,7 +1367,8 @@ def ensure_schema(db_file=None):
             ('cycle_topic', "TEXT DEFAULT ''"),
             ('cycle_topic_number', 'INTEGER'),
             ('initial_visited_mosques', "TEXT DEFAULT '[]'"),
-            ('manual_visited_by_cycle', "TEXT DEFAULT '{}'")
+            ('manual_visited_by_cycle', "TEXT DEFAULT '{}'"),
+            ('skip_rest_rotation', 'BOOLEAN DEFAULT 0')
         ],
         'assignment': [
             ('cycle_number', 'INTEGER DEFAULT 1'),
